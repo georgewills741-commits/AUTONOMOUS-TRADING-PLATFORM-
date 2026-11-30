@@ -935,9 +935,10 @@ def _gives_a_finite_value_or_a_refusal(
 
 
 # Gate 3's F-39: a value an indicator carries on the way to its result is refused when it is
-# below a float's normal range but for zero. Each case is refused by one check alone, the one it
-# names, and would give a value without it; its closes are multiples of the smallest normal
-# float, _M, or that float plus multiples of the smallest float, _U.
+# below a float's normal range but for zero. Each case but the review's RSI and MACD is refused by
+# one check alone, the one it names, and would give a value without it. The closes, but for the
+# gains' share's, are multiples of the smallest normal float, _M, or that float plus multiples
+# of the smallest float, _U.
 _M, _U = sys.float_info.min, math.ulp(0.0)
 _BELOW_NORMAL: list[tuple[str, Callable[..., object], tuple[int, ...], list[float]]] = [
     ("a sum, the review's ATR", atr, (2,), [_M, _M + _U, _M + _U]),
