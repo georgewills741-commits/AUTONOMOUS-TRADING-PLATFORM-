@@ -9,15 +9,17 @@ every amount field of a contract refuse a float. A bar's prices become floats as
 range, where a float holds it with fewer bits or not at all, is refused, as is such a ratio of
 prices (`_log_ratio`); sums are taken with `math.fsum`, rounded once. A value an indicator
 carries on the way to its result is refused too when it falls below that range but for zero
-(`_normal`): each sum, each of Wilder's averages, each exponential average and each change and
-step that leads to it, the RSI's share of the gains, and MACD's line and histogram, since what
-follows from a value held with fewer bits need not be the definition's. A difference of two
-prices that falls below that range is exact, so the RSI's changes and the true ranges are not
-refused. Over a long run of unchanged closes Wilder's averages shrink until they reach that
-range, after about a thousand such bars at a period of 2 and ten thousand at 14, and the RSI
-and the ATR are then refused. The results are the same for the same bars on the same platform;
-across platforms the last digits can differ (the Stage 2 plan's risks), so a result's evidence
-identifier digests its inputs and parameters, never its value.
+(`_normal`): each sum, each of Wilder's averages and each exponential average, the RSI's share
+of the gains, and MACD's line and histogram, since what follows from a value held with fewer
+bits need not be the definition's. The values within one step are not refused: the RSI's
+changes and the true ranges, differences of two prices, are exact even below that range, and an
+exponential average's change and step below it are rounded by at most half the last place of
+the smallest normal float, which leaves the average they give as precise as a float holds it.
+Over a long run of unchanged closes Wilder's averages shrink until they reach that range, after
+about a thousand such bars at a period of 2 and ten thousand at 14, and the RSI and the ATR are
+then refused. The results are the same for the same bars on the same platform; across platforms
+the last digits can differ (the Stage 2 plan's risks), so a result's evidence identifier
+digests its inputs and parameters, never its value.
 
 Every indicator reads a series of `Validated` bars of one market and one interval, closed, in
 order, one per interval: anything else raises `TypeError` or `ValueError`. A series with bars
@@ -201,9 +203,7 @@ def _ema_series(values: Sequence[float], period: int) -> list[float]:
     current = _normal(_sum(values[:period]) / period)
     averages = [current]
     for value in values[period:]:
-        change = _normal(value - current)
-        step = _normal(change * k)
-        current = _normal(step + current)
+        current = _normal((value - current) * k + current)
         averages.append(current)
     return averages
 

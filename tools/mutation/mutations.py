@@ -7448,24 +7448,10 @@ MUTATIONS: list[Mutation] = [
         TESTS,
     ),
     Mutation(
-        "S2-U7 EMA: a change below the normal range read",
-        _U7_INDICATORS,
-        "        change = _normal(value - current)\n",
-        "        change = value - current\n",
-        TESTS,
-    ),
-    Mutation(
-        "S2-U7 EMA: a step below the normal range read",
-        _U7_INDICATORS,
-        "        step = _normal(change * k)\n",
-        "        step = change * k\n",
-        TESTS,
-    ),
-    Mutation(
         "S2-U7 EMA: a later average below the normal range read",
         _U7_INDICATORS,
-        "        current = _normal(step + current)\n",
-        "        current = step + current\n",
+        "        current = _normal((value - current) * k + current)\n",
+        "        current = (value - current) * k + current\n",
         TESTS,
     ),
     Mutation(

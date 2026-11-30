@@ -948,13 +948,6 @@ _BELOW_NORMAL: list[tuple[str, Callable[..., object], tuple[int, ...], list[floa
         (1, 3, 2),
         [n * _M for n in (3, 12, 6, 12, 3)],
     ),
-    ("a change from an exponential average", ema, (3,), [_M, _M, _M, _M + _U]),
-    (
-        "a step of an exponential average",
-        ema,
-        (2,),
-        [n * _M for n in (3, 7, 6, 10, 10, 8, 11)],
-    ),
     (
         "a later exponential average",
         macd,
@@ -1000,6 +993,27 @@ def test_a_value_an_indicator_carries_below_a_float_s_normal_range_is_refused(
     ) as refused:
         indicator(bars, *periods, now_ns=USE, limits=LIMITS)
     assert refused.value.cause is RefusalCause.UNDEFINED
+
+
+def test_an_exponential_average_whose_change_or_step_is_below_the_normal_range_is_given() -> (
+    None
+):
+    # Gate 3's F-39: a change or a step below a float's normal range is rounded by at most half the
+    # last place of the smallest normal float, which leaves the average it gives as precise as a
+    # float holds it. _M, _M, _M and _M + _U at a period of 3: (_M + _M + _M) / 3 = _M, then
+    # _M + _U / 2, which a float rounds to _M; and closes whose steps fall below the range, against
+    # exact fractions.
+    flat = series([repr(close) for close in (_M, _M, _M, _M + _U)])
+    assert ema(flat, 3, now_ns=USE, limits=LIMITS).value == _M
+    closes = [n * _M for n in (3, 7, 6, 10, 10, 8, 11)]
+    exact = [Fraction(close) for close in closes]
+    average = sum(exact[:2], Fraction(0)) / 2
+    for close in exact[2:]:
+        average += (close - average) * Fraction(2, 3)
+    value = ema(
+        series([repr(close) for close in closes]), 2, now_ns=USE, limits=LIMITS
+    ).value
+    assert value == pytest.approx(float(average), rel=1e-15)
 
 
 def test_a_long_run_of_unchanged_closes_takes_wilder_s_averages_below_the_normal_range() -> (
