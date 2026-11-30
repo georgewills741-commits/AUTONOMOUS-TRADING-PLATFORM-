@@ -52,7 +52,7 @@ def spread_metrics(
     """The spread of a ticker's or a book snapshot's best bid and ask.
 
     The mid is (bid + ask) / 2 and the spread ask - bid, both exact; the relative spread is the
-    spread divided by the mid, rounded up to a multiple of `increment`, above zero
+    spread divided by the mid, rounded up to a multiple of `increment`, an increment above zero
     (`atp.numeric.divide`), so it is never understated. Data without a best bid or a best ask
     is refused (MISSING_INPUT), as is data not VALID when validated or at `now_ns`, the time of
     use, under `limits`.

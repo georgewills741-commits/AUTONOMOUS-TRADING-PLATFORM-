@@ -7,9 +7,17 @@ builds one, so never `atp.numeric`, which alone builds amounts; and `atp.numeric
 every amount field of a contract refuse a float. A bar's prices become floats as they are read
 (`_price`), each the float nearest its exact value, and a price outside a float's normal
 range, where a float holds it with fewer bits or not at all, is refused, as is such a ratio of
-prices (`_log_ratio`); sums are taken with `math.fsum`, rounded once. The results are the same for the same bars on the same platform; across platforms the
-last digits can differ (the Stage 2 plan's risks), so a result's evidence identifier digests its
-inputs and parameters, never its value.
+prices (`_log_ratio`); sums are taken with `math.fsum`, rounded once. A value an indicator
+carries on the way to its result is refused too when it falls below that range but for zero
+(`_normal`): each sum, each of Wilder's averages, each exponential average and each change and
+step that leads to it, the RSI's share of the gains, and MACD's line and histogram, since what
+follows from a value held with fewer bits need not be the definition's. A difference of two
+prices that falls below that range is exact, so the RSI's changes and the true ranges are not
+refused. Over a long run of unchanged closes Wilder's averages shrink until they reach that
+range, after about a thousand such bars at a period of 2 and ten thousand at 14, and the RSI
+and the ATR are then refused. The results are the same for the same bars on the same platform;
+across platforms the last digits can differ (the Stage 2 plan's risks), so a result's evidence
+identifier digests its inputs and parameters, never its value.
 
 Every indicator reads a series of `Validated` bars of one market and one interval, closed, in
 order, one per interval: anything else raises `TypeError` or `ValueError`. A series with bars
@@ -114,10 +122,10 @@ def _price(value: Decimal) -> float:
 
 
 def _sum(values: Iterable[float]) -> float:
-    """The sum of `values`, rounded once (`math.fsum`); a sum beyond what a float holds is
-    refused."""
+    """The sum of `values`, rounded once (`math.fsum`); a sum beyond what a float holds, or below
+    its normal range but for zero (`_normal`), is refused."""
     try:
-        return math.fsum(values)
+        return _normal(math.fsum(values))
     except OverflowError:
         raise CalculationRefused(
             RefusalCause.UNDEFINED, "a sum is beyond what a float holds"
@@ -132,6 +140,16 @@ def _finite(value: float) -> float:
     if not math.isfinite(value):
         raise CalculationRefused(
             RefusalCause.UNDEFINED, "the result is beyond what a float holds"
+        )
+    return value
+
+
+def _normal(value: float) -> float:
+    """`value`, refused when it is not zero and below a float's normal range, where a float holds
+    it with fewer bits, so that what is computed from it need not be the definition's value."""
+    if value != 0.0 and abs(value) < _SMALLEST_NORMAL:
+        raise CalculationRefused(
+            RefusalCause.UNDEFINED, "a value is below a float's normal range"
         )
     return value
 
@@ -180,10 +198,12 @@ def _ema_series(values: Sequence[float], period: int) -> list[float]:
     the mean of the first `period` values, and each next one EMA + (value - EMA) × k, with
     k = 2 / (period + 1)."""
     k = 2.0 / (period + 1)
-    current = _sum(values[:period]) / period
+    current = _normal(_sum(values[:period]) / period)
     averages = [current]
     for value in values[period:]:
-        current = (value - current) * k + current
+        change = _normal(value - current)
+        step = _normal(change * k)
+        current = _normal(step + current)
         averages.append(current)
     return averages
 
@@ -229,29 +249,31 @@ def rsi(
 
     Each close's change from the one before is a gain or a loss. The first average gain and loss
     are the means of the first `period`; each next one is (average × (period - 1) + this one) /
-    period. The RSI is 100 - 100 / (1 + average gain / average loss): 100 with no loss, and
-    refused (UNDEFINED) with neither a gain nor a loss.
+    period. The RSI is 100 × average gain / (average gain + average loss), which is 100 - 100 /
+    (1 + average gain / average loss) without that form's loss of digits when the gains are
+    small: 100 with no loss, and refused (UNDEFINED) with neither a gain nor a loss.
     """
     _check_period(period)
     series = _series(bars, period + 1, now_ns, limits)
     changes = [later - earlier for earlier, later in pairwise(_closes(series))]
     gains = [max(change, 0.0) for change in changes]
     losses = [max(-change, 0.0) for change in changes]
-    average_gain = _sum(gains[:period]) / period
-    average_loss = _sum(losses[:period]) / period
+    average_gain = _normal(_sum(gains[:period]) / period)
+    average_loss = _normal(_sum(losses[:period]) / period)
     for gain, loss in zip(gains[period:], losses[period:], strict=True):
-        average_gain = (average_gain * (period - 1) + gain) / period
-        average_loss = (average_loss * (period - 1) + loss) / period
-    if average_loss == 0:
-        if average_gain == 0:
-            raise CalculationRefused(
-                RefusalCause.UNDEFINED,
-                "the RSI of prices that never moved is not defined",
-            )
-        value = 100.0
-    else:
-        value = 100.0 - 100.0 / (1.0 + average_gain / average_loss)
-    return _indicator(IndicatorKind.RSI, (period,), value, series)
+        average_gain = _normal((average_gain * (period - 1) + gain) / period)
+        average_loss = _normal((average_loss * (period - 1) + loss) / period)
+    if average_gain == 0 and average_loss == 0:
+        raise CalculationRefused(
+            RefusalCause.UNDEFINED,
+            "the RSI of prices that never moved is not defined",
+        )
+    share = average_gain / _sum((average_gain, average_loss))
+    if share == 0 < average_gain:
+        raise CalculationRefused(
+            RefusalCause.UNDEFINED, "the gains' share is below a float's normal range"
+        )
+    return _indicator(IndicatorKind.RSI, (period,), 100.0 * _normal(share), series)
 
 
 def macd(
@@ -277,7 +299,7 @@ def macd(
     fast_averages = _ema_series(closes, fast)[slow - fast :]
     slow_averages = _ema_series(closes, slow)
     line = [
-        fast_value - slow_value
+        _normal(fast_value - slow_value)
         for fast_value, slow_value in zip(fast_averages, slow_averages, strict=True)
     ]
     signal_value = _ema_series(line, signal)[-1]
@@ -286,7 +308,10 @@ def macd(
         _indicator(IndicatorKind.MACD_LINE, periods, line[-1], series),
         _indicator(IndicatorKind.MACD_SIGNAL, periods, signal_value, series),
         _indicator(
-            IndicatorKind.MACD_HISTOGRAM, periods, line[-1] - signal_value, series
+            IndicatorKind.MACD_HISTOGRAM,
+            periods,
+            _normal(line[-1] - signal_value),
+            series,
         ),
     )
 
@@ -311,9 +336,9 @@ def atr(
     for earlier, bar in pairwise(series):
         high, low, close = _price(bar.high), _price(bar.low), _price(earlier.close)
         ranges.append(max(high - low, abs(high - close), abs(low - close)))
-    value = _sum(ranges[:period]) / period
+    value = _normal(_sum(ranges[:period]) / period)
     for true_range in ranges[period:]:
-        value = (value * (period - 1) + true_range) / period
+        value = _normal((value * (period - 1) + true_range) / period)
     return _indicator(IndicatorKind.ATR, (period,), value, series)
 
 

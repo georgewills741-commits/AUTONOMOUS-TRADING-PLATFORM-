@@ -11,6 +11,7 @@ import statistics
 import sys
 from collections.abc import Callable, Sequence
 from decimal import Decimal
+from fractions import Fraction
 from functools import partial
 
 import pytest
@@ -51,7 +52,7 @@ SECOND = 1_000_000_000
 START = 1_763_600_000 * SECOND
 INTERVAL = 60
 # The time of use: ten minutes after the first bar opened, when the last bar of every series
-# below, at most seven bars long, is VALID.
+# below read at it, at most seven bars long, is VALID.
 USE = START + 600 * SECOND
 LIMITS = ValidationLimits(
     streams=tuple(
@@ -839,7 +840,8 @@ def test_every_indicator_gives_a_finite_value_or_a_refusal(
     closes: list[str], data: st.DataObject
 ) -> None:
     # Gate 3's F-14 and F-21: at every period its bars allow, no exception but a refusal leaves
-    # an indicator, and no value it gives is infinite or not a number.
+    # an indicator, and no value it gives is infinite or not a number, or below a float's normal
+    # range but for zero (F-39).
     others = data.draw(st.lists(CLOSES, min_size=len(closes), max_size=len(closes)))
     bars, other = series(closes), series(others, base="ETH")
     count = len(bars)
@@ -915,8 +917,8 @@ def test_every_indicator_of_closes_at_a_float_s_limits_gives_a_finite_value_or_a
 def _gives_a_finite_value_or_a_refusal(
     call: Callable[[], object], case: object
 ) -> None:
-    """Check that `call` gives finite values or is refused, and raises nothing else; a failure
-    names `case`."""
+    """Check that `call` gives finite values, each zero or within a float's normal range, or is
+    refused, and raises nothing else; a failure names `case`."""
     try:
         result = call()
     except CalculationRefused:
@@ -925,7 +927,121 @@ def _gives_a_finite_value_or_a_refusal(
         error.add_note(f"the case: {case}")
         raise
     results = result if isinstance(result, tuple) else (result,)
-    assert all(math.isfinite(item.value) for item in results), case
+    assert all(
+        math.isfinite(item.value)
+        and (item.value == 0 or abs(item.value) >= sys.float_info.min)
+        for item in results
+    ), case
+
+
+# Gate 3's F-39: a value an indicator carries on the way to its result is refused when it is
+# below a float's normal range but for zero. Each case is refused by one check alone, the one it
+# names, and would give a value without it; its closes are multiples of the smallest normal
+# float, _M, or that float plus multiples of the smallest float, _U.
+_M, _U = sys.float_info.min, math.ulp(0.0)
+_BELOW_NORMAL: list[tuple[str, Callable[..., object], tuple[int, ...], list[float]]] = [
+    ("a sum, the review's ATR", atr, (2,), [_M, _M + _U, _M + _U]),
+    (
+        "the first exponential average",
+        macd,
+        (1, 3, 2),
+        [n * _M for n in (3, 12, 6, 12, 3)],
+    ),
+    ("a change from an exponential average", ema, (3,), [_M, _M, _M, _M + _U]),
+    (
+        "a step of an exponential average",
+        ema,
+        (2,),
+        [n * _M for n in (3, 7, 6, 10, 10, 8, 11)],
+    ),
+    (
+        "a later exponential average",
+        macd,
+        (1, 2, 3),
+        [n * _M for n in (11, 7, 6, 1, 12, 4)],
+    ),
+    ("the first average gain", rsi, (3,), [n * _M for n in (12, 6, 8, 3, 9)]),
+    ("the first average loss", rsi, (2,), [n * _M for n in (4, 3, 12, 3)]),
+    ("a later average gain", rsi, (1,), [n * _M for n in (5.5, 5.5, 6, 7)]),
+    ("a later average loss", rsi, (2,), [n * _M for n in (4, 1, 3, 11, 9)]),
+    ("the gains' share", rsi, (2,), [1e10, 1e-300, 3e-300]),
+    (
+        "the gains' share, which a float reads as zero",
+        rsi,
+        (2,),
+        [1e308, 1e-300, 3e-300],
+    ),
+    ("MACD's line", macd, (1, 3, 2), [n * _M for n in (12, 3, 8, 3)]),
+    ("MACD's histogram", macd, (1, 3, 2), [n * _M for n in (7, 7, 5, 4)]),
+    ("the first average true range", atr, (3,), [n * _M for n in (5, 6, 6, 6)]),
+    ("a later average true range", atr, (2,), [n * _M for n in (10, 9, 8, 8, 11)]),
+    ("the review's RSI", rsi, (2,), [_M, _M + 3 * _U, _M + 2 * _U]),
+    (
+        "the review's MACD",
+        macd,
+        (2, 3, 2),
+        [_M, _M + 4 * _U, _M + 9 * _U, _M + 5 * _U, _M + 12 * _U],
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("indicator", "periods", "closes"),
+    [case[1:] for case in _BELOW_NORMAL],
+    ids=[case[0] for case in _BELOW_NORMAL],
+)
+def test_a_value_an_indicator_carries_below_a_float_s_normal_range_is_refused(
+    indicator: Callable[..., object], periods: tuple[int, ...], closes: list[float]
+) -> None:
+    bars = series([repr(close) for close in closes])
+    with pytest.raises(
+        CalculationRefused, match="below a float's normal range"
+    ) as refused:
+        indicator(bars, *periods, now_ns=USE, limits=LIMITS)
+    assert refused.value.cause is RefusalCause.UNDEFINED
+
+
+def test_a_long_run_of_unchanged_closes_takes_wilder_s_averages_below_the_normal_range() -> (
+    None
+):
+    # Gate 3's F-39: closes 1, 2 and 1.5, then n more of 1.5, at a period of 2. The averages start
+    # at a gain of 0.5, a loss of 0.25 and a true range of 0.75, and each unchanged close halves
+    # them: the RSI stays 100 × 2/3 while the average loss, 0.25 × 2^-n, is at least the smallest
+    # normal float, 2^-1022, up to n = 1,020, and the ATR, 0.75 × 2^-n, up to n = 1,021.
+    def calculate(n: int) -> list[float | None]:
+        bars = series(["1", "2", *["1.5"] * (n + 1)])
+        when = START + len(bars) * INTERVAL * SECOND
+        values: list[float | None] = []
+        for indicator in (rsi, atr):
+            try:
+                values.append(indicator(bars, 2, now_ns=when, limits=LIMITS).value)
+            except CalculationRefused as refused:
+                assert refused.cause is RefusalCause.UNDEFINED
+                assert "below a float's normal range" in str(refused)
+                values.append(None)
+        return values
+
+    assert calculate(1020) == [100 * (2 / 3), 0.75 * 2.0**-1020]
+    assert calculate(1021) == [None, 0.75 * 2.0**-1021]
+    assert calculate(1022) == [None, None]
+
+
+@pytest.mark.req("QNT-002")
+def test_the_rsi_of_a_small_gain_keeps_its_digits() -> None:
+    # Gate 3's F-39: one gain of 2^-49 and then losses, at a period of 2. The RSI, about 8.9e-15,
+    # is 100 × average gain / (average gain + average loss); 100 - 100 / (1 + average gain /
+    # average loss) would read it as 0, since 1 + a ratio below 2^-53 is 1 in a float.
+    closes = ["10", "10.000000000000002", "5", "2.5", "1.25", "0.625"]
+    exact = [Fraction(float(close)) for close in closes]
+    changes = [later - earlier for earlier, later in itertools.pairwise(exact)]
+    gains = [max(change, Fraction(0)) for change in changes]
+    losses = [max(-change, Fraction(0)) for change in changes]
+    gain, loss = sum(gains[:2], Fraction(0)) / 2, sum(losses[:2], Fraction(0)) / 2
+    for next_gain, next_loss in zip(gains[2:], losses[2:], strict=True):
+        gain, loss = (gain + next_gain) / 2, (loss + next_loss) / 2
+    value = rsi(series(closes), 2, now_ns=USE, limits=LIMITS).value
+    assert value == pytest.approx(float(100 * gain / (gain + loss)), rel=1e-12)
+    assert 8.8e-15 < value < 8.9e-15
 
 
 class _Forged(Validated[OhlcvBar]):  # type: ignore[misc]
