@@ -1003,6 +1003,9 @@ def test_an_identifier_s_inputs_are_evidence_identifiers() -> None:
         calculation_id("atp.quant.spread", "1.0", [], ["not-an-identifier"])
     with pytest.raises(ValueError, match="evidence identifier"):
         calculation_id("atp.quant.spread", "1.0", [], ["a" * 64 + "\n"])
+    # Every input is checked, not only the last.
+    with pytest.raises(ValueError, match="evidence identifier"):
+        calculation_id("atp.quant.spread", "1.0", [], ["not-an-identifier", "a" * 64])
     first, second = "a" * 64, "b" * 64
     assert calculation_id("a", "1.0", [], [first, second]) != calculation_id(
         "a", "1.0", [], [second, first]
@@ -1345,6 +1348,10 @@ def test_a_fee_takes_the_schedule_of_its_market_s_type() -> None:
     )
     assert result.schedule == settings.fees[1]
     assert (result.rate, str(result.fee)) == (amount("0.0005"), "0.5000")
+    # And the schedule listed first, for a spot market.
+    spot = estimate_fee(settings, market("spot"), LiquidityRole.TAKER, amount("1000"))
+    assert spot.schedule == settings.fees[0]
+    assert (spot.rate, str(spot.fee)) == (amount("0.002"), "2.000")
 
 
 def test_each_result_repeats_the_arguments_it_was_given() -> None:

@@ -528,6 +528,83 @@ def test_the_bar_before_the_last_must_have_been_valid_when_validated() -> None:
     assert refused.value.cause is RefusalCause.INELIGIBLE_INPUT
 
 
+# Gate 3's F-38: the rules of a series hold for every bar given, not only for those an
+# indicator's periods need. Each calculation below, at its smallest periods, reads at most the
+# last three of seven bars, and the first or the second bar breaks a rule.
+
+_Bars = list[Validated[OhlcvBar]]
+_EVERY_CALCULATION: dict[str, Callable[[_Bars, _Bars], object]] = {
+    "sma": lambda bars, other: sma(bars, 1, now_ns=USE, limits=LIMITS),
+    "ema": lambda bars, other: ema(bars, 1, now_ns=USE, limits=LIMITS),
+    "rsi": lambda bars, other: rsi(bars, 1, now_ns=USE, limits=LIMITS),
+    "atr": lambda bars, other: atr(bars, 1, now_ns=USE, limits=LIMITS),
+    "macd": lambda bars, other: macd(bars, 1, 2, 1, now_ns=USE, limits=LIMITS),
+    "simple return": lambda bars, other: simple_return(
+        bars, 1, now_ns=USE, limits=LIMITS
+    ),
+    "log return": lambda bars, other: log_return(bars, 1, now_ns=USE, limits=LIMITS),
+    "volatility": lambda bars, other: volatility(bars, 2, now_ns=USE, limits=LIMITS),
+    "correlation": lambda bars, other: correlation(
+        bars, other, 2, now_ns=USE, limits=LIMITS
+    ),
+    "correlation's other series": lambda bars, other: correlation(
+        other, bars, 2, now_ns=USE, limits=LIMITS
+    ),
+}
+_BROKEN_RULES: dict[str, tuple[type[Exception], str]] = {
+    "not VALID when validated": (CalculationRefused, "the bar was not VALID"),
+    "validated after the time of use": (
+        CalculationRefused,
+        "before the bar was validated",
+    ),
+    "open": (ValueError, "closed bars"),
+    "of another market": (ValueError, "one market and one interval"),
+    "of another interval": (ValueError, "one market and one interval"),
+}
+
+
+def _breaking(rule: str) -> tuple[int, Validated[OhlcvBar]]:
+    """A bar that breaks `rule`, and its place among seven: the first for the rules on the bar
+    itself, the second for those that compare a bar with the first."""
+    prices = ("100", "100", "100", "100")
+    if rule == "not VALID when validated":
+        place, item, when = 0, _bar(prices, 0, "BTC", True), START + 3600 * SECOND
+    elif rule == "validated after the time of use":
+        place, item, when = 0, _bar(prices, 0, "BTC", True), USE + SECOND
+    elif rule == "open":
+        place, item, when = 0, _bar(prices, 0, "BTC", False), START + 60 * SECOND
+    elif rule == "of another market":
+        place, item, when = 1, _bar(prices, 1, "SOL", True), START + 120 * SECOND
+    else:
+        place = 1
+        item = _bar(prices, 1, "BTC", True, interval=2 * INTERVAL)
+        when = START + 180 * SECOND
+    data = MarketDataValidator(LIMITS).validate(
+        item, now_ns=when, drifting_venues=frozenset()
+    )
+    assert isinstance(data, Validated)
+    return place, data
+
+
+@pytest.mark.req("MKD-012")
+@pytest.mark.parametrize("rule", list(_BROKEN_RULES))
+@pytest.mark.parametrize("name", list(_EVERY_CALCULATION))
+def test_every_series_rule_holds_for_bars_beyond_those_needed(
+    name: str, rule: str
+) -> None:
+    calculation = _EVERY_CALCULATION[name]
+    other = series(_SECOND, base="ETH")
+    calculation(series(_FIRST), other)  # the series as validated pass
+    place, data = _breaking(rule)
+    broken = series(_FIRST)
+    broken[place] = data
+    error, text = _BROKEN_RULES[rule]
+    with pytest.raises(error, match=text) as raised:
+        calculation(broken, other)
+    if isinstance(raised.value, CalculationRefused):
+        assert raised.value.cause is RefusalCause.INELIGIBLE_INPUT
+
+
 def test_prices_below_one_are_read() -> None:
     assert sma(
         series(["0.5", "0.25", "0.75"]), 3, now_ns=USE, limits=LIMITS
