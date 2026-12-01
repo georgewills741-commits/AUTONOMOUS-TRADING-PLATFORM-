@@ -9,10 +9,9 @@ file naming its table, its contracts and their versions, its day, and its row co
 and compared, row by row, with the database's rows, each of which its contracts check again;
 made durable; and only then is the day dropped from the database. The comparison is of the
 SHA-256 of each side's rows in order, read in batches, so a day of any size is verified in
-bounded memory. A day of any other table but
-the gaps', which are kept, is dropped. A day whose archive fails in any step keeps its rows,
-and its result says why; it is tried again at the next `retain`. While a day is archived, writes
-into it wait, so no row is dropped unarchived.
+bounded memory. A day of any other table but the gaps', which are kept, is dropped. A day whose
+archive fails in any step keeps its rows, and its result says why; it is tried again at the
+next `retain`. While a day is archived, writes into it wait, so no row is dropped unarchived.
 
 An archive file is read back with `read_archive`, through the same contracts.
 """

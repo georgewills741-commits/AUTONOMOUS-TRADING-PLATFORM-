@@ -756,32 +756,100 @@ def pydantic_findings(source_root: Path) -> list[str]:
     return findings
 
 
-# The module admitted to INTEGER_DIVISION_ALLOWED to turn times into days, and the one divisor
-# it may use.
+# The module admitted to INTEGER_DIVISION_ALLOWED to turn times into days, the one divisor it
+# may use, and that divisor's one value: a day's length in nanoseconds.
 DAY_DIVISION_MODULE = "atp.marketdata._archive"
 DAY_DIVISOR = "DAY_NS"
+DAY_LENGTH_NS = 86_400_000_000_000
+
+
+def _day_divisor_bindings(tree: ast.Module) -> list[ast.AST]:
+    """Every binding of `DAY_DIVISOR` in a module, in any form: an assignment or deletion, a
+    parameter, an import's name, an exception's or a pattern's name, or a definition's."""
+    return [
+        node
+        for node in ast.walk(tree)
+        if (
+            isinstance(node, ast.Name)
+            and isinstance(node.ctx, ast.Store | ast.Del)
+            and node.id == DAY_DIVISOR
+        )
+        or (isinstance(node, ast.arg) and node.arg == DAY_DIVISOR)
+        or (isinstance(node, ast.alias) and (node.asname or node.name) == DAY_DIVISOR)
+        or (
+            isinstance(
+                node,
+                ast.ExceptHandler
+                | ast.MatchAs
+                | ast.MatchStar
+                | ast.FunctionDef
+                | ast.AsyncFunctionDef
+                | ast.ClassDef,
+            )
+            and node.name == DAY_DIVISOR
+        )
+    ]
 
 
 def day_division_findings(source_root: Path) -> list[str]:
-    """Integer divisions and remainders in `DAY_DIVISION_MODULE` by anything but `DAY_NS`, the
-    length of a day: the one division its admission allows."""
+    """Integer division and remainder in `DAY_DIVISION_MODULE` other than by `DAY_NS`, the
+    length of a day: the one division its admission allows. Only `//`, `%`, their augmented
+    forms, and a call of `divmod` are allowed, each by `DAY_NS`; `divmod` named in any other way
+    (handed on, or reached as an attribute and not called), the `operator` module's division,
+    and a context's `divide_int` are findings whatever they divide by, and so is `DAY_NS` bound
+    anywhere but once, at module level, to a day's length in nanoseconds."""
     path = source_root / Path(*DAY_DIVISION_MODULE.split(".")).with_suffix(".py")
+    tree = _parse(path)
+    operator_names = {
+        name
+        for wanted in OPERATOR_DIVISION
+        for name in _imported_names(tree, "operator", wanted)
+    }
     findings: list[str] = []
-    for node in ast.walk(_parse(path)):
+    called: set[int] = set()
+    for node in ast.walk(tree):
         divisor: ast.expr | None
         if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.FloorDiv, ast.Mod)):
-            divisor, line = node.right, node.lineno
+            divisor = node.right
         elif isinstance(node, ast.AugAssign) and isinstance(
             node.op, (ast.FloorDiv, ast.Mod)
         ):
-            divisor, line = node.value, node.lineno
+            divisor = node.value
         elif isinstance(node, ast.Call) and _called_name(node) == "divmod":
-            divisor = node.args[1] if len(node.args) == 2 else None
-            line = node.lineno
+            called.add(id(node.func))
+            divisor = (
+                node.args[1] if len(node.args) == 2 and not node.keywords else None
+            )
         else:
             continue
         if not (isinstance(divisor, ast.Name) and divisor.id == DAY_DIVISOR):
-            findings.append(f"{DAY_DIVISION_MODULE}:{line}: divides by another value")
+            findings.append(
+                f"{DAY_DIVISION_MODULE}:{node.lineno}: divides by another value"
+            )
+    for node in ast.walk(tree):
+        if id(node) in called:
+            continue
+        if (isinstance(node, ast.Name) and node.id in {"divmod", *operator_names}) or (
+            isinstance(node, ast.Attribute)
+            and node.attr in DIVISION_METHODS | OPERATOR_DIVISION
+        ):
+            findings.append(
+                f"{DAY_DIVISION_MODULE}:{node.lineno}: divides in another form"
+            )
+    definition = [
+        statement.target
+        for statement in tree.body
+        if isinstance(statement, ast.AnnAssign)
+        and isinstance(statement.target, ast.Name)
+        and statement.target.id == DAY_DIVISOR
+        and isinstance(statement.value, ast.Constant)
+        and type(statement.value.value) is int
+        and statement.value.value == DAY_LENGTH_NS
+    ]
+    if _day_divisor_bindings(tree) != definition or len(definition) != 1:
+        findings.append(
+            f"{DAY_DIVISION_MODULE}: {DAY_DIVISOR} is not bound once, to a day's length"
+        )
     return findings
 
 
@@ -2021,7 +2089,22 @@ def test_the_archive_divides_times_only_by_the_length_of_a_day() -> None:
         "x = 7 // 2\n",
         "x = 7 % DAY\n",
         "x = 7\nx //= 3\n",
+        "x = 7\nx %= DAY\n",
         "x = divmod(7, 2)\n",
+        "x = divmod(7, b=DAY_NS)\n",
+        "f = divmod\nx = f(7, DAY_NS)\n",
+        "import builtins\nf = builtins.divmod\n",
+        "import operator\nx = operator.floordiv(7, DAY_NS)\n",
+        "import operator as op\nx = op.mod(7, DAY_NS)\n",
+        "from operator import ifloordiv as f\nx = f(7, DAY_NS)\n",
+        "x = context.divide_int(7, DAY_NS)\n",
+        "DAY_NS = 7\n",
+        "del DAY_NS\n",
+        "def f(DAY_NS: int) -> int:\n    return 7 // DAY_NS\n",
+        "for DAY_NS in (7,):\n    pass\n",
+        "from os import sep as DAY_NS\n",
+        "def DAY_NS() -> None:\n    pass\n",
+        "try:\n    pass\nexcept ValueError as DAY_NS:\n    pass\n",
     ],
 )
 def test_the_day_division_scanner_finds_planted_samples(
@@ -2029,6 +2112,25 @@ def test_the_day_division_scanner_finds_planted_samples(
 ) -> None:
     path = copy_of_source / Path(*DAY_DIVISION_MODULE.split(".")).with_suffix(".py")
     path.write_text(path.read_text(encoding="utf-8") + planted, encoding="utf-8")
+    assert day_division_findings(copy_of_source)
+
+
+def test_the_day_division_scanner_allows_division_by_a_day(
+    copy_of_source: Path,
+) -> None:
+    path = copy_of_source / Path(*DAY_DIVISION_MODULE.split(".")).with_suffix(".py")
+    planted = "x = divmod(7, DAY_NS)\ny = 7 // DAY_NS\nz = 7\nz %= DAY_NS\n"
+    path.write_text(path.read_text(encoding="utf-8") + planted, encoding="utf-8")
+    assert day_division_findings(copy_of_source) == []
+
+
+def test_the_day_division_scanner_requires_a_day_s_length(copy_of_source: Path) -> None:
+    path = copy_of_source / Path(*DAY_DIVISION_MODULE.split(".")).with_suffix(".py")
+    text = path.read_text(encoding="utf-8")
+    definition = f"{DAY_DIVISOR}: Final = 86_400_000_000_000\n"
+    assert text.count(definition) == 1
+    hour = f"{DAY_DIVISOR}: Final = 3_600_000_000_000\n"
+    path.write_text(text.replace(definition, hour), encoding="utf-8")
     assert day_division_findings(copy_of_source)
 
 
