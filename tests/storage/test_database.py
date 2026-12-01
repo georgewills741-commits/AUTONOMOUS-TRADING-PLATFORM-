@@ -32,8 +32,6 @@ from atp.storage import (
 )
 from tests.conftest import DatabaseServer
 
-pytestmark = pytest.mark.req("TEC-006", "ARCH-042")
-
 
 def _read[T](outcome: Outcome[T, StorageFailure]) -> tuple[str, object]:
     return outcome.fold(
@@ -151,6 +149,7 @@ def test_the_password_comes_from_the_declared_server_secret_only(
     assert database_server.password not in repr(failure)
 
 
+@pytest.mark.req("TEC-006", "ARCH-042")
 def test_a_transaction_commits_and_gives_its_value(
     configuration: Configuration,
 ) -> None:
@@ -204,6 +203,7 @@ def test_the_connection_takes_its_settings_from_the_configuration_alone(
     )
 
 
+@pytest.mark.req("ARCH-042")
 def test_nothing_listening_is_a_connection_failure(
     database_server: DatabaseServer, database_name: str
 ) -> None:
@@ -214,6 +214,7 @@ def test_nothing_listening_is_a_connection_failure(
     assert failure.cause is FailureCause.CONNECTION_FAILED
 
 
+@pytest.mark.req("ARCH-042")
 def test_a_statement_the_server_refuses_is_a_server_error_and_nothing_commits(
     configuration: Configuration,
 ) -> None:
@@ -234,6 +235,7 @@ def test_a_statement_the_server_refuses_is_a_server_error_and_nothing_commits(
     assert _run(configuration, count) == ("SUCCESS", 0)
 
 
+@pytest.mark.req("ARCH-042")
 def test_after_a_failure_the_next_transaction_opens_another_connection(
     configuration: Configuration,
 ) -> None:
@@ -262,6 +264,7 @@ def test_after_a_failure_the_next_transaction_opens_another_connection(
     assert after != first
 
 
+@pytest.mark.req("ARCH-042")
 def test_work_that_runs_out_of_time_before_the_commit_is_a_failure(
     configuration: Configuration,
 ) -> None:
@@ -313,6 +316,7 @@ def _count(configuration: Configuration) -> object:
     return _run(configuration, count)
 
 
+@pytest.mark.req("ARCH-042")
 def test_a_commit_without_an_answer_in_time_is_a_timeout(
     configuration: Configuration, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -323,6 +327,7 @@ def test_a_commit_without_an_answer_in_time_is_a_timeout(
     assert _count(configuration) == ("SUCCESS", 1)
 
 
+@pytest.mark.req("ARCH-042")
 @pytest.mark.parametrize(
     "error",
     [
@@ -342,6 +347,7 @@ def test_a_commit_whose_connection_breaks_is_unknown(
     assert _count(configuration) == ("SUCCESS", 1)
 
 
+@pytest.mark.req("ARCH-042")
 def test_a_commit_the_server_refuses_is_a_server_error(
     configuration: Configuration, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -354,6 +360,7 @@ def test_a_commit_the_server_refuses_is_a_server_error(
     )
 
 
+@pytest.mark.req("ARCH-042")
 def test_the_work_s_own_error_reaches_the_caller_and_nothing_commits(
     configuration: Configuration,
 ) -> None:
@@ -372,6 +379,7 @@ def test_the_work_s_own_error_reaches_the_caller_and_nothing_commits(
     assert _run(configuration, table) == ("SUCCESS", True)
 
 
+@pytest.mark.req("ARCH-042")
 def test_a_program_error_reaches_the_caller(configuration: Configuration) -> None:
     async def wrong(connection: Connection) -> None:
         await connection.execute("SELECT %s, %s", (1,))
@@ -405,6 +413,7 @@ def test_one_transaction_runs_at_a_time(configuration: Configuration) -> None:
     assert events == ["slow starts", "slow ends", "quick starts"]
 
 
+@pytest.mark.req("ARCH-042")
 def test_a_server_that_never_answers_is_a_connection_failure(
     database_server: DatabaseServer, database_name: str
 ) -> None:
@@ -430,6 +439,7 @@ def test_a_server_that_never_answers_is_a_connection_failure(
         )
 
 
+@pytest.mark.req("ARCH-042")
 def test_a_refusal_while_connecting_is_a_connection_failure_whatever_its_sqlstate(
     configuration: Configuration, monkeypatch: pytest.MonkeyPatch
 ) -> None:

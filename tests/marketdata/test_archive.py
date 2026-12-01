@@ -46,8 +46,6 @@ from atp.storage import Connection, Database, StorageFailure, migrate
 from tests.conftest import DatabaseServer
 from tests.marketdata.conftest import LIMITS, LINEAGE, NOW, items, trade, validated
 
-pytestmark = pytest.mark.req("MKD-007", "TEC-012")
-
 OLD = NOW - (RETENTION_DAYS + 1) * DAY_NS
 """A receipt time whose whole day is older than V-18 at NOW."""
 KEPT = NOW - RETENTION_DAYS * DAY_NS
@@ -174,6 +172,7 @@ type _Remaining = tuple[
 ]
 
 
+@pytest.mark.req("MKD-007", "TEC-006", "TEC-012")
 def test_days_older_than_v18_are_archived_verified_and_dropped(
     configuration: Configuration, tmp_path: Path
 ) -> None:
@@ -295,6 +294,7 @@ def test_days_older_than_v18_are_archived_verified_and_dropped(
     )
 
 
+@pytest.mark.req("MKD-007", "TEC-012")
 def test_an_archive_names_its_form_table_contracts_day_and_rows(
     configuration: Configuration, tmp_path: Path
 ) -> None:
@@ -352,6 +352,7 @@ def test_an_archive_names_its_form_table_contracts_day_and_rows(
     connection.close()
 
 
+@pytest.mark.req("TEC-012")
 def test_a_day_that_ends_within_v18_is_kept(
     configuration: Configuration, tmp_path: Path
 ) -> None:
@@ -367,6 +368,7 @@ def test_a_day_that_ends_within_v18_is_kept(
     assert list(tmp_path.iterdir()) == []
 
 
+@pytest.mark.req("MKD-007", "TEC-012")
 def test_without_an_archive_directory_the_archived_tables_keep_their_days(
     configuration: Configuration,
 ) -> None:
@@ -390,6 +392,7 @@ def test_without_an_archive_directory_the_archived_tables_keep_their_days(
     assert (trades, tickers) == (2, 0)
 
 
+@pytest.mark.req("MKD-007", "TEC-012")
 def test_an_archive_that_cannot_be_written_keeps_the_day_s_rows(
     configuration: Configuration, tmp_path: Path
 ) -> None:
@@ -416,6 +419,7 @@ def test_an_archive_that_cannot_be_written_keeps_the_day_s_rows(
     assert not_a_directory.read_text(encoding="utf-8") == "not a directory"
 
 
+@pytest.mark.req("MKD-004", "MKD-007")
 def test_a_row_its_contract_refuses_keeps_its_day(
     configuration: Configuration, tmp_path: Path
 ) -> None:
@@ -447,6 +451,7 @@ def test_a_row_its_contract_refuses_keeps_its_day(
     assert list((tmp_path / "marketdata_trade").iterdir()) == []
 
 
+@pytest.mark.req("MKD-007")
 def test_an_archive_already_written_is_kept_only_if_it_is_the_day_s_rows(
     configuration: Configuration, tmp_path: Path
 ) -> None:
@@ -498,6 +503,7 @@ def test_an_archive_already_written_is_kept_only_if_it_is_the_day_s_rows(
     assert trades == 3
 
 
+@pytest.mark.req("MKD-007")
 def test_an_archive_file_is_read_only_in_its_own_form(
     configuration: Configuration, tmp_path: Path
 ) -> None:
@@ -580,6 +586,7 @@ def test_retention_s_time_is_checked(configuration: Configuration) -> None:
     _session(configuration, run)
 
 
+@pytest.mark.req("MKD-007")
 def test_days_that_cannot_be_listed_are_reported_and_nothing_is_dropped(
     database_server: DatabaseServer, database_name: str
 ) -> None:
@@ -602,6 +609,7 @@ def test_days_that_cannot_be_listed_are_reported_and_nothing_is_dropped(
     )
 
 
+@pytest.mark.req("MKD-007")
 def test_writes_into_a_day_wait_while_it_is_archived(
     database_server: DatabaseServer,
     configuration: Configuration,
@@ -637,6 +645,7 @@ def test_writes_into_a_day_wait_while_it_is_archived(
     assert all(result.dropped for result in results)
 
 
+@pytest.mark.req("MKD-007", "TEC-012")
 def test_a_chunk_that_is_not_one_day_keeps_its_rows(
     configuration: Configuration, tmp_path: Path
 ) -> None:
@@ -662,6 +671,7 @@ def test_a_chunk_that_is_not_one_day_keeps_its_rows(
     assert trades == 2
 
 
+@pytest.mark.req("MKD-007")
 def test_an_archive_already_written_with_other_values_is_not_kept(
     configuration: Configuration, tmp_path: Path
 ) -> None:

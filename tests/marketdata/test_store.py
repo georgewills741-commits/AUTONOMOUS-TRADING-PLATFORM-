@@ -63,8 +63,6 @@ from tests.marketdata.conftest import (
     validated,
 )
 
-pytestmark = pytest.mark.req("MKD-007")
-
 
 def _value[T](outcome: Outcome[T, StorageFailure]) -> T:
     def refused(kind: str) -> T:
@@ -170,7 +168,7 @@ _SQL_TYPES = {
 }
 
 
-@pytest.mark.req("MKD-005", "MKD-010")
+@pytest.mark.req("MKD-005", "MKD-007", "MKD-010")
 def test_each_table_is_as_the_code_declares_it(configuration: Configuration) -> None:
     async def columns(connection: Connection) -> dict[str, list[tuple[object, ...]]]:
         found: dict[str, list[tuple[object, ...]]] = {}
@@ -220,7 +218,7 @@ def test_each_table_is_as_the_code_declares_it(configuration: Configuration) -> 
         )
 
 
-@pytest.mark.req("MKD-005", "MKD-010", "TEC-003")
+@pytest.mark.req("MKD-005", "MKD-007", "MKD-010", "TEC-003")
 def test_every_kind_of_item_comes_back_as_it_was_stored(
     configuration: Configuration,
 ) -> None:
@@ -254,6 +252,7 @@ def test_every_kind_of_item_comes_back_as_it_was_stored(
             assert back.validation_version == v.validation_version
 
 
+@pytest.mark.req("MKD-007")
 def test_an_amount_written_with_a_positive_exponent_comes_back_written_out(
     configuration: Configuration,
 ) -> None:
@@ -272,6 +271,7 @@ def test_an_amount_written_with_a_positive_exponent_comes_back_written_out(
     assert back.item == item.item
 
 
+@pytest.mark.req("MKD-007")
 def test_quarantined_items_and_untranslatable_input_come_back(
     configuration: Configuration,
 ) -> None:
@@ -330,6 +330,7 @@ def test_quarantined_items_and_untranslatable_input_come_back(
     assert inputs == (untranslatable,)
 
 
+@pytest.mark.req("MKD-007")
 def test_a_record_is_given_with_its_own_quarantine_record() -> None:
     async def run() -> None:
         writer = _writer(Database.__new__(Database))
@@ -350,6 +351,7 @@ def test_a_record_is_given_with_its_own_quarantine_record() -> None:
     asyncio.run(run())
 
 
+@pytest.mark.req("MKD-004", "MKD-007")
 @pytest.mark.parametrize(
     ("table", "change"),
     [
@@ -393,6 +395,7 @@ def test_a_value_its_contract_refuses_is_refused_when_read(
         assert value not in str(refused.value)
 
 
+@pytest.mark.req("MKD-004", "MKD-007")
 @pytest.mark.parametrize(
     "change",
     [
@@ -426,6 +429,7 @@ def test_a_quarantined_item_that_is_not_its_record_s_is_refused(
         _session(configuration, run)
 
 
+@pytest.mark.req("MKD-007")
 def test_items_are_read_by_receipt_within_the_range_and_limit(
     configuration: Configuration,
 ) -> None:
@@ -487,6 +491,7 @@ def test_a_read_s_range_and_limit_are_checked(
         _session(configuration, run)
 
 
+@pytest.mark.req("MKD-004", "MKD-007")
 def test_an_amount_numeric_cannot_hold_is_counted_in_a_gap_and_written(
     configuration: Configuration,
 ) -> None:
@@ -536,7 +541,7 @@ def test_an_amount_numeric_cannot_hold_is_counted_in_a_gap_and_written(
     assert gap.recorded_time_ns == NOW + 7
 
 
-@pytest.mark.req("ARCH-042")
+@pytest.mark.req("MKD-004", "MKD-007")
 def test_a_full_queue_sheds_the_record_into_a_gap_without_waiting(
     configuration: Configuration,
 ) -> None:
@@ -563,7 +568,7 @@ def _closed_port() -> int:
     return port
 
 
-@pytest.mark.req("ARCH-042")
+@pytest.mark.req("ARCH-042", "MKD-004", "MKD-007")
 def test_a_database_outage_fails_writes_records_gaps_and_the_hot_path_runs_on(
     database_server: DatabaseServer, database_name: str
 ) -> None:
@@ -632,7 +637,7 @@ async def _terminate(database_server: DatabaseServer, name: str, allow: bool) ->
     await asyncio.to_thread(block)
 
 
-@pytest.mark.req("ARCH-042")
+@pytest.mark.req("ARCH-042", "MKD-007")
 def test_records_wait_through_a_short_outage_and_are_written_after_it(
     database_server: DatabaseServer, database_name: str, configuration: Configuration
 ) -> None:
@@ -683,7 +688,7 @@ def _lose_the_commit_answer_once(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(psycopg.AsyncConnection, "commit", commit)
 
 
-@pytest.mark.req("ARCH-042")
+@pytest.mark.req("ARCH-042", "MKD-007")
 def test_a_batch_whose_commit_is_unknown_is_written_again_and_stored_once(
     configuration: Configuration, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -713,6 +718,7 @@ def test_a_batch_whose_commit_is_unknown_is_written_again_and_stored_once(
     assert (gap.cause, gap.records) == (GapCause.SHED, 1)
 
 
+@pytest.mark.req("ARCH-042", "MKD-004", "MKD-007")
 def test_a_batch_the_server_refuses_is_counted_in_a_gap(
     configuration: Configuration,
 ) -> None:
@@ -742,6 +748,7 @@ def test_a_batch_the_server_refuses_is_counted_in_a_gap(
     )
 
 
+@pytest.mark.req("MKD-004", "MKD-007")
 def test_a_table_whose_contracts_are_not_the_code_s_stops_the_writer(
     configuration: Configuration,
 ) -> None:
@@ -761,6 +768,7 @@ def test_a_table_whose_contracts_are_not_the_code_s_stops_the_writer(
     assert (gap.cause, gap.records) == (GapCause.WRITE_FAILED, 1)
 
 
+@pytest.mark.req("MKD-004", "MKD-007")
 def test_records_left_when_the_writer_stops_are_counted(
     configuration: Configuration, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -781,6 +789,7 @@ def test_records_left_when_the_writer_stops_are_counted(
     )
 
 
+@pytest.mark.req("MKD-007")
 def test_a_stopped_writer_writes_what_is_queued_then_returns(
     configuration: Configuration,
 ) -> None:
@@ -827,6 +836,7 @@ def test_a_writer_s_settings_are_checked(options: dict[str, object]) -> None:
         )
 
 
+@pytest.mark.req("MKD-004")
 def test_gaps_merge_by_record_kind_venue_market_stream_and_cause(
     configuration: Configuration,
 ) -> None:
@@ -872,7 +882,7 @@ def _lose_the_commit_before_it_is_sent(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(psycopg.AsyncConnection, "commit", commit)
 
 
-@pytest.mark.req("ARCH-042")
+@pytest.mark.req("ARCH-042", "MKD-004")
 def test_gaps_written_in_a_transaction_whose_result_is_unknown_are_written_again(
     configuration: Configuration, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -902,7 +912,7 @@ def test_gaps_written_in_a_transaction_whose_result_is_unknown_are_written_again
     assert (gap.cause, gap.records) == (GapCause.SHED, 1)
 
 
-@pytest.mark.req("ARCH-042")
+@pytest.mark.req("ARCH-042", "MKD-004")
 def test_a_write_cancelled_in_its_transaction_counts_its_records_as_unknown(
     database_server: DatabaseServer, configuration: Configuration
 ) -> None:
@@ -932,6 +942,7 @@ def test_a_write_cancelled_in_its_transaction_counts_its_records_as_unknown(
     assert (gap.cause, gap.records) == (GapCause.WRITE_UNKNOWN, 3)
 
 
+@pytest.mark.req("MKD-007")
 def test_a_table_whose_contracts_are_not_the_code_s_is_not_read(
     configuration: Configuration,
 ) -> None:

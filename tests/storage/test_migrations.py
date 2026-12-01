@@ -42,8 +42,6 @@ from atp.storage import (
 )
 from tests.conftest import DatabaseServer
 
-pytestmark = pytest.mark.req("MIG-012", "TEC-006")
-
 
 def _value[T](outcome: Outcome[T, StorageFailure]) -> T:
     def refused(kind: str) -> T:
@@ -124,6 +122,7 @@ def _sample(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Migration,
     return load_migrations("sample", _package(tmp_path, monkeypatch, _SAMPLE))
 
 
+@pytest.mark.req("MIG-012")
 def test_the_platform_s_migrations_load() -> None:
     (storage,) = load_migrations(STORAGE_COMPONENT, "atp.storage")
     assert (storage.component, storage.version, storage.name) == (
@@ -141,6 +140,7 @@ def test_the_platform_s_migrations_load() -> None:
     assert not market_data.rewrites_rows
 
 
+@pytest.mark.req("MIG-012")
 @pytest.mark.parametrize(
     "files",
     [
@@ -177,6 +177,7 @@ def test_files_other_than_sql_are_not_migrations(
     assert [m.name for m in load_migrations("sample", package)] == ["first"]
 
 
+@pytest.mark.req("MIG-012", "TEC-006")
 def test_migrations_run_from_empty_and_a_rerun_applies_nothing(
     configuration: Configuration,
 ) -> None:
@@ -210,6 +211,7 @@ def test_migrations_run_from_empty_and_a_rerun_applies_nothing(
     assert _with_database(configuration, run) == {"storage": 1, "marketdata": 1}
 
 
+@pytest.mark.req("MIG-012")
 def test_the_schema_version_of_an_empty_database_is_empty(
     configuration: Configuration,
 ) -> None:
@@ -222,6 +224,7 @@ def test_the_schema_version_of_an_empty_database_is_empty(
     assert _with_database(configuration, run) == {}
 
 
+@pytest.mark.req("MIG-012", "TEC-006")
 def test_migrations_run_from_each_earlier_version(
     database_server: DatabaseServer,
     tmp_path: Path,
@@ -274,6 +277,7 @@ def _applied(configuration: Configuration) -> list[tuple[object, ...]]:
     )
 
 
+@pytest.mark.req("MIG-012")
 def test_a_changed_migration_is_refused(
     configuration: Configuration, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -289,6 +293,7 @@ def test_a_changed_migration_is_refused(
     assert _applied(configuration) == [("sample", 1), ("storage", 1)]
 
 
+@pytest.mark.req("MIG-012")
 def test_a_database_newer_than_the_code_is_refused(
     configuration: Configuration, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -298,6 +303,7 @@ def test_a_database_newer_than_the_code_is_refused(
         _migrate(configuration, (sample[:2],))
 
 
+@pytest.mark.req("MIG-012")
 def test_migrations_given_twice_or_out_of_order_are_refused(
     configuration: Configuration, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -316,6 +322,7 @@ def test_migrations_given_twice_or_out_of_order_are_refused(
     ) == [(True,)]
 
 
+@pytest.mark.req("MIG-012")
 def test_a_migration_that_rewrites_rows_needs_a_restorable_backup_first(
     configuration: Configuration, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -362,6 +369,7 @@ def test_a_migration_that_rewrites_rows_needs_a_restorable_backup_first(
     assert _migrate(configuration, (sample,)) == {"storage": 1, "sample": 2}
 
 
+@pytest.mark.req("MIG-012")
 def test_concurrent_migrations_apply_each_migration_once(
     configuration: Configuration,
 ) -> None:
@@ -395,6 +403,7 @@ class _Server:
         return self._row
 
 
+@pytest.mark.req("TEC-006")
 @pytest.mark.parametrize(
     ("version", "license_"),
     [
@@ -411,6 +420,7 @@ def test_a_server_other_than_postgresql_16_under_the_apache_license_is_refused(
         asyncio.run(require_server(_Server(version, license_)))  # type: ignore[arg-type]
 
 
+@pytest.mark.req("TEC-006")
 def test_the_test_server_is_postgresql_16_under_the_apache_license(
     configuration: Configuration,
 ) -> None:
@@ -509,6 +519,7 @@ def test_values_that_are_not_amounts_are_not_held() -> None:
     assert not numeric_holds(Decimal("Infinity"))
 
 
+@pytest.mark.req("TEC-006")
 @pytest.mark.parametrize(
     "text",
     [
