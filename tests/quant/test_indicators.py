@@ -1113,9 +1113,12 @@ def test_an_indicator_s_and_a_correlation_s_identifiers_have_their_form() -> Non
 
 
 def test_a_close_beyond_what_a_float_holds_is_refused_not_read_as_infinite() -> None:
-    # Read as infinite, it would give an RSI of 100: a gain, and no loss.
-    with pytest.raises(CalculationRefused) as refused:
-        rsi(series(["1", "1e400"]), 1, now_ns=USE, limits=LIMITS)
+    # Read as infinite, it would give an RSI of 0 over the closes after it: a loss without bound,
+    # and no gain. (An infinite gain gives no value since the RSI's form of Gate 3's F-39.)
+    with pytest.raises(
+        CalculationRefused, match="a price is beyond what a float holds"
+    ) as refused:
+        rsi(series(["1e400", "1", "1"]), 2, now_ns=USE, limits=LIMITS)
     assert refused.value.cause is RefusalCause.UNDEFINED
 
 
