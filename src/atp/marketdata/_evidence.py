@@ -12,7 +12,8 @@ import json
 import re
 from typing import Final
 
-from atp.marketdata._contracts import _INT64_MAX, VENUE_PATTERN, MarketRef, Stream
+from atp.contracts import VENUE_PATTERN
+from atp.marketdata._contracts import _INT64_MAX, MarketRef, Stream
 
 EVIDENCE_FORM: Final = "atp.evidence/1"
 """The name and version of the form hashed below; a change to the form is a new version."""

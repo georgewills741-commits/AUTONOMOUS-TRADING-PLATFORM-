@@ -58,12 +58,12 @@ from decimal import Decimal
 from itertools import pairwise
 from typing import Final, final
 
+from atp.contracts import InstrumentType
 from atp.marketdata._contracts import (
     BookLevel,
     BookSnapshot,
     BookUpdate,
     Freshness,
-    InstrumentType,
     MarketMetadata,
     MarketRef,
     MarketStatus,

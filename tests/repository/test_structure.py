@@ -17,8 +17,9 @@
   `to_integral_value`, rounding dunders, `__float__`, or `__int__`; no `math`, `cmath`, or
   `statistics`; no `float` or `complex` called or handed on as a converter; no integer
   division, remainder, or `divmod` (also a decimal context's `divide_int`) outside the modules
-  in `INTEGER_DIVISION_ALLOWED` (`atp.numeric._rounding`, and `atp.measurement._statistics`,
-  which finds a percentile's rank). Only the modules in
+  in `INTEGER_DIVISION_ALLOWED` (`atp.numeric._rounding`, `atp.measurement._statistics`,
+  which finds a percentile's rank, and `atp.marketdata._archive`, which divides times only by
+  the length of a day, `DAY_NS`). Only the modules in
   `FLOAT_ALLOWED` are exempt: `atp.quant._indicators`, whose indicators TEC-003 allows in
   floats (the Stage 2 plan's D5).
 - No float reaches an amount (D5): a module in `FLOAT_ALLOWED` imports only what
@@ -82,9 +83,10 @@ TESTS_ROOT = REPOSITORY_ROOT / "tests"
 ALLOWED_IMPORTS: dict[str, frozenset[str]] = {
     "numeric": frozenset(),
     "contracts": frozenset({"numeric"}),
-    "config": frozenset({"contracts", "numeric", "marketdata"}),
+    "config": frozenset({"contracts", "numeric"}),
     "cli": frozenset({"config"}),
-    "marketdata": frozenset({"contracts"}),
+    "storage": frozenset({"config", "contracts", "numeric"}),
+    "marketdata": frozenset({"contracts", "storage"}),
     "measurement": frozenset(),
     "health": frozenset({"contracts", "marketdata"}),
     "exchange": frozenset({"contracts", "marketdata"}),
@@ -197,7 +199,7 @@ FLOAT_MODULES = frozenset({"math", "cmath", "statistics"})
 # module that implements rounding uses `divmod` exactly (N4). A module that divides only
 # integers (timestamps, counts) gets its entry here by a reviewed change (numerical policy, N4).
 INTEGER_DIVISION_ALLOWED = frozenset(
-    {"atp.numeric._rounding", "atp.measurement._statistics"}
+    {"atp.numeric._rounding", "atp.measurement._statistics", "atp.marketdata._archive"}
 )
 FLOAT_CONVERTERS = frozenset({"float", "complex"})
 # Modules allowed to use floats and float rounding (TEC-003: indicators, signals, research).
@@ -742,6 +744,35 @@ def pydantic_findings(source_root: Path) -> list[str]:
                         if alias.name not in PYDANTIC_ALLOWED
                         and alias.name not in PYDANTIC_VALIDATORS
                     )
+    return findings
+
+
+# The module admitted to INTEGER_DIVISION_ALLOWED to turn times into days, and the one divisor
+# it may use.
+DAY_DIVISION_MODULE = "atp.marketdata._archive"
+DAY_DIVISOR = "DAY_NS"
+
+
+def day_division_findings(source_root: Path) -> list[str]:
+    """Integer divisions and remainders in `DAY_DIVISION_MODULE` by anything but `DAY_NS`, the
+    length of a day: the one division its admission allows."""
+    path = source_root / Path(*DAY_DIVISION_MODULE.split(".")).with_suffix(".py")
+    findings: list[str] = []
+    for node in ast.walk(_parse(path)):
+        divisor: ast.expr | None
+        if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.FloorDiv, ast.Mod)):
+            divisor, line = node.right, node.lineno
+        elif isinstance(node, ast.AugAssign) and isinstance(
+            node.op, (ast.FloorDiv, ast.Mod)
+        ):
+            divisor, line = node.value, node.lineno
+        elif isinstance(node, ast.Call) and _called_name(node) == "divmod":
+            divisor = node.args[1] if len(node.args) == 2 else None
+            line = node.lineno
+        else:
+            continue
+        if not (isinstance(divisor, ast.Name) and divisor.id == DAY_DIVISOR):
+            findings.append(f"{DAY_DIVISION_MODULE}:{line}: divides by another value")
     return findings
 
 
@@ -1897,6 +1928,28 @@ def test_integer_division_is_allowed_only_in_the_rounding_module(
         rounding.read_text(encoding="utf-8"), encoding="utf-8"
     )
     assert rounding_findings(copy_of_source)
+
+
+def test_the_archive_divides_times_only_by_the_length_of_a_day() -> None:
+    assert DAY_DIVISION_MODULE in INTEGER_DIVISION_ALLOWED
+    assert day_division_findings(SOURCE_ROOT) == []
+
+
+@pytest.mark.parametrize(
+    "planted",
+    [
+        "x = 7 // 2\n",
+        "x = 7 % DAY\n",
+        "x = 7\nx //= 3\n",
+        "x = divmod(7, 2)\n",
+    ],
+)
+def test_the_day_division_scanner_finds_planted_samples(
+    copy_of_source: Path, planted: str
+) -> None:
+    path = copy_of_source / Path(*DAY_DIVISION_MODULE.split(".")).with_suffix(".py")
+    path.write_text(path.read_text(encoding="utf-8") + planted, encoding="utf-8")
+    assert day_division_findings(copy_of_source)
 
 
 def test_a_float_conversion_is_found_inside_atp_numeric_too(

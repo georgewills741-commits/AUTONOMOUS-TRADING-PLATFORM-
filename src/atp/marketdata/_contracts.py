@@ -17,10 +17,15 @@ from typing import Annotated, Final
 
 from pydantic import AfterValidator, Field, ValidationInfo, field_validator
 
-from atp.contracts import Amount, Contract, ContractVersion, PydanticCustomError
-
-VENUE_PATTERN: Final = r"^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$"
-"""A venue's identifier: lowercase letters and digits, in parts joined by hyphens."""
+from atp.contracts import (
+    VENUE_PATTERN,
+    Amount,
+    Contract,
+    ContractVersion,
+    IdempotencyKey,
+    InstrumentType,
+    PydanticCustomError,
+)
 
 ASSET_PATTERN: Final = r"^[A-Z0-9]{1,32}$"
 """An asset's code, as the platform writes it: capital letters and digits."""
@@ -38,14 +43,6 @@ _VENUE_TEXT: Final = r"^[\x20-\x7e]{1,200}$"
 _COMPONENT: Final = r"^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)*$"
 # Times and sequences fit a signed 64-bit integer, as the database stores them (D6).
 _INT64_MAX: Final = 2**63 - 1
-
-
-class InstrumentType(enum.Enum):
-    """An instrument type of PLT-011."""
-
-    SPOT = "spot"
-    PERPETUAL = "perpetual"
-    MARGIN = "margin"
 
 
 class TimeResolution(enum.Enum):
@@ -123,6 +120,29 @@ class QuarantineCause(enum.Enum):
     EXCHANGE_INCONSISTENCY = "exchange-inconsistency"
     OUTLIER = "outlier"
     CLOCK_PROBLEM = "clock-problem"
+
+
+class RecordKind(enum.Enum):
+    """What this system stores: an item it validated, an item it quarantined with its record,
+    or an adapter's record of input it could not translate."""
+
+    VALIDATED_ITEM = "validated-item"
+    QUARANTINED_ITEM = "quarantined-item"
+    UNTRANSLATABLE_INPUT = "untranslatable-input"
+
+
+class GapCause(enum.Enum):
+    """Why records this system received are missing from storage, or may be: the write queue
+    was full; an amount a NUMERIC column cannot hold as the same amount; the write did not
+    commit; no answer came in time to its commit, or its commit's result is unknown, so they
+    may be stored; or the writer stopped before writing them."""
+
+    SHED = "shed"
+    NOT_STORABLE = "not-storable"
+    WRITE_FAILED = "write-failed"
+    WRITE_TIMED_OUT = "write-timed-out"
+    WRITE_UNKNOWN = "write-unknown"
+    STOPPED = "stopped"
 
 
 class UntranslatableCause(enum.Enum):
@@ -477,3 +497,60 @@ class UntranslatableInput(Contract):
     cause: UntranslatableCause
     content_sha256: str = Field(pattern=EVIDENCE_ID_PATTERN)
     content_length: int = Field(ge=0, le=_INT64_MAX)
+
+
+class DataGap(Contract):
+    """Records this system received and did not store, or may not have stored (MKD-004's
+    missing data; MKD-007): their kind, venue, market, given exactly when they are items whose
+    stream is not the venue's status, a market of that venue, and stream; why; how many; and
+    the first and last of their receipt times. Its identity makes writing it again record it
+    once, and its time is when the first of them was found missing."""
+
+    contract_id = "atp.marketdata.data-gap"
+    contract_version = ContractVersion(1, 0)
+
+    gap_id: IdempotencyKey
+    record_kind: RecordKind
+    venue: str = Field(pattern=VENUE_PATTERN)
+    market: MarketRef | None = None
+    stream: Stream
+    cause: GapCause
+    records: int = Field(ge=1, le=_INT64_MAX)
+    first_receive_time_ns: Nanoseconds
+    last_receive_time_ns: Nanoseconds
+    recorded_time_ns: Nanoseconds
+
+    @field_validator("stream")
+    @classmethod
+    def _check_market(cls, stream: Stream, info: ValidationInfo) -> Stream:
+        # A refused kind, market, or venue is absent from the data: its own refusal is
+        # reported.
+        if "market" not in info.data or "record_kind" not in info.data:
+            return stream
+        market = info.data["market"]
+        named = (
+            info.data["record_kind"] is not RecordKind.UNTRANSLATABLE_INPUT
+            and stream is not Stream.VENUE_STATUS
+        )
+        if (market is not None) != named:
+            raise PydanticCustomError(
+                "market_for_record",
+                "a gap names its market exactly when its records are items whose stream is "
+                "not the venue's status",
+            )
+        venue = info.data.get("venue")
+        if market is not None and venue is not None and market.venue != venue:
+            raise PydanticCustomError(
+                "market_venue", "a gap's market is of the gap's venue"
+            )
+        return stream
+
+    @field_validator("last_receive_time_ns")
+    @classmethod
+    def _check_order(cls, last: int, info: ValidationInfo) -> int:
+        first = info.data.get("first_receive_time_ns")
+        if first is not None and last < first:
+            raise PydanticCustomError(
+                "receive_time_order", "the last receipt time is not before the first"
+            )
+        return last

@@ -1,0 +1,170 @@
+{
+  "$defs": {
+    "GapCause": {
+      "description": "Why records this system received are missing from storage, or may be: the write queue\nwas full; an amount a NUMERIC column cannot hold as the same amount; the write did not\ncommit; no answer came in time to its commit, or its commit's result is unknown, so they\nmay be stored; or the writer stopped before writing them.",
+      "enum": [
+        "shed",
+        "not-storable",
+        "write-failed",
+        "write-timed-out",
+        "write-unknown",
+        "stopped"
+      ],
+      "title": "GapCause",
+      "type": "string"
+    },
+    "InstrumentType": {
+      "description": "An instrument type of PLT-011.",
+      "enum": [
+        "spot",
+        "perpetual",
+        "margin"
+      ],
+      "title": "InstrumentType",
+      "type": "string"
+    },
+    "MarketRef": {
+      "additionalProperties": false,
+      "description": "A market: its venue, its base and quote assets, its instrument type, and, for a perpetual,\nthe asset it settles in. A margin market trades its spot market's book.",
+      "properties": {
+        "base": {
+          "pattern": "^[A-Z0-9]{1,32}$",
+          "title": "Base",
+          "type": "string"
+        },
+        "instrument_type": {
+          "$ref": "#/$defs/InstrumentType"
+        },
+        "quote": {
+          "pattern": "^[A-Z0-9]{1,32}$",
+          "title": "Quote",
+          "type": "string"
+        },
+        "settle": {
+          "anyOf": [
+            {
+              "pattern": "^[A-Z0-9]{1,32}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Settle"
+        },
+        "venue": {
+          "pattern": "^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$",
+          "title": "Venue",
+          "type": "string"
+        }
+      },
+      "required": [
+        "venue",
+        "base",
+        "quote",
+        "instrument_type"
+      ],
+      "title": "MarketRef",
+      "type": "object"
+    },
+    "RecordKind": {
+      "description": "What this system stores: an item it validated, an item it quarantined with its record,\nor an adapter's record of input it could not translate.",
+      "enum": [
+        "validated-item",
+        "quarantined-item",
+        "untranslatable-input"
+      ],
+      "title": "RecordKind",
+      "type": "string"
+    },
+    "Stream": {
+      "description": "A kind of market data, as an adapter receives it.",
+      "enum": [
+        "markets",
+        "ticker",
+        "trades",
+        "book",
+        "ohlcv",
+        "funding",
+        "venue-status"
+      ],
+      "title": "Stream",
+      "type": "string"
+    }
+  },
+  "$id": "atp.marketdata.data-gap/1.0",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Records this system received and did not store, or may not have stored (MKD-004's\nmissing data; MKD-007): their kind, venue, market, given exactly when they are items whose\nstream is not the venue's status, a market of that venue, and stream; why; how many; and\nthe first and last of their receipt times. Its identity makes writing it again record it\nonce, and its time is when the first of them was found missing.",
+  "properties": {
+    "cause": {
+      "$ref": "#/$defs/GapCause"
+    },
+    "first_receive_time_ns": {
+      "maximum": 9223372036854775807,
+      "minimum": 0,
+      "title": "First Receive Time Ns",
+      "type": "integer"
+    },
+    "gap_id": {
+      "description": "An idempotency key: 32 lowercase hexadecimal characters.",
+      "pattern": "^[0-9a-f]{32}$",
+      "title": "Gap Id",
+      "type": "string"
+    },
+    "last_receive_time_ns": {
+      "maximum": 9223372036854775807,
+      "minimum": 0,
+      "title": "Last Receive Time Ns",
+      "type": "integer"
+    },
+    "market": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/MarketRef"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "record_kind": {
+      "$ref": "#/$defs/RecordKind"
+    },
+    "recorded_time_ns": {
+      "maximum": 9223372036854775807,
+      "minimum": 0,
+      "title": "Recorded Time Ns",
+      "type": "integer"
+    },
+    "records": {
+      "maximum": 9223372036854775807,
+      "minimum": 1,
+      "title": "Records",
+      "type": "integer"
+    },
+    "stream": {
+      "$ref": "#/$defs/Stream"
+    },
+    "venue": {
+      "pattern": "^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$",
+      "title": "Venue",
+      "type": "string"
+    }
+  },
+  "required": [
+    "gap_id",
+    "record_kind",
+    "venue",
+    "stream",
+    "cause",
+    "records",
+    "first_receive_time_ns",
+    "last_receive_time_ns",
+    "recorded_time_ns"
+  ],
+  "title": "DataGap",
+  "type": "object"
+}

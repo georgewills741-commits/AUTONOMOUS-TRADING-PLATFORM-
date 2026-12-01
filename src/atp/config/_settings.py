@@ -17,8 +17,14 @@ from typing import Annotated, Final
 
 from pydantic import Field, ValidationInfo, field_validator
 
-from atp.contracts import Amount, Contract, ContractVersion, PydanticCustomError
-from atp.marketdata import VENUE_PATTERN, InstrumentType
+from atp.contracts import (
+    VENUE_PATTERN,
+    Amount,
+    Contract,
+    ContractVersion,
+    InstrumentType,
+    PydanticCustomError,
+)
 
 # An identifier (MIG-027): lowercase letters and digits, in parts joined by hyphens, starting
 # with a letter. `$` ends the text in the validator's regular expressions and in JSON Schema's,
