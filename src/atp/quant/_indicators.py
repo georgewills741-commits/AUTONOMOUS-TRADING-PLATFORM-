@@ -150,7 +150,8 @@ def _finite(value: float) -> float:
 
 def _normal(value: float) -> float:
     """`value`, refused when it is not zero and below a float's normal range, whatever its sign,
-    where a float holds it with fewer bits, so that what is computed from it need not be the definition's value."""
+    where a float holds it with fewer bits, so that what is computed from it need not be the
+    definition's value."""
     if value != 0.0 and abs(value) < _SMALLEST_NORMAL:
         raise CalculationRefused(
             RefusalCause.UNDEFINED, "a value is below a float's normal range"
