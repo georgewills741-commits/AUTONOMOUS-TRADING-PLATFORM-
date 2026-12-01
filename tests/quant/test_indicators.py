@@ -680,6 +680,12 @@ def test_bars_of_another_interval_are_wrong_arguments() -> None:
             ["1e-400", "1e-400"],
             lambda bars: log_return(bars, 1, now_ns=USE, limits=LIMITS),
         ),
+        # A price beyond what a float holds before a close of 1, whose return over it a float
+        # would hold, -1: only the price's own check refuses it.
+        (
+            ["1e400", "1"],
+            lambda bars: simple_return(bars, 1, now_ns=USE, limits=LIMITS),
+        ),
         # A sum beyond what a float holds, and a result beyond it.
         (["1e308", "1.5e308"], lambda bars: sma(bars, 2, now_ns=USE, limits=LIMITS)),
         (
@@ -1243,11 +1249,17 @@ def test_a_one_bar_ratio_is_the_later_close_over_the_earlier(name: str) -> None:
 
 
 def test_a_price_below_a_float_s_normal_range_is_refused() -> None:
-    # A price well below the smallest normal float, and the float just below it.
+    # A price well below the smallest normal float, and the float just below it, each before a
+    # close of 1, with which its sum and its ratio are within the normal range: only the price's
+    # own check refuses it, since Gate 3's F-39 refuses a sum below the range too.
     for close in ("2.2e-308", "2.225073858507201e-308"):
-        with pytest.raises(CalculationRefused) as refused:
-            sma(series([close]), 1, now_ns=USE, limits=LIMITS)
-        assert refused.value.cause is RefusalCause.UNDEFINED
+        bars = series([close, "1"])
+        for calculate in (partial(sma, bars, 2), partial(simple_return, bars, 1)):
+            with pytest.raises(
+                CalculationRefused, match="a price is beyond what a float holds"
+            ) as refused:
+                calculate(now_ns=USE, limits=LIMITS)
+            assert refused.value.cause is RefusalCause.UNDEFINED
     lowest = sma(series(["2.2250738585072014e-308"]), 1, now_ns=USE, limits=LIMITS)
     assert lowest.value == sys.float_info.min
 
