@@ -84,7 +84,7 @@ def test_a_configuration_without_a_database_is_refused() -> None:
         ),
         secrets=(),
     )
-    with pytest.raises(StorageNotConfigured):
+    with pytest.raises(StorageNotConfigured, match="gives no database"):
         Database(configuration, connect_timeout_seconds=5)
 
 
@@ -123,7 +123,7 @@ def test_the_password_comes_from_the_declared_server_secret_only(
         environment=configuration.environment,
         secrets=(),
     )
-    with pytest.raises(StorageNotConfigured):
+    with pytest.raises(StorageNotConfigured, match="password secret"):
         Database(other, connect_timeout_seconds=5)
     # A secret of the same name but another kind is not the database's password.
     another_kind = Configuration(
@@ -136,7 +136,7 @@ def test_the_password_comes_from_the_declared_server_secret_only(
             ),
         ),
     )
-    with pytest.raises(StorageNotConfigured):
+    with pytest.raises(StorageNotConfigured, match="password secret"):
         Database(another_kind, connect_timeout_seconds=5)
     wrong = Configuration(
         portable=configuration.portable,
