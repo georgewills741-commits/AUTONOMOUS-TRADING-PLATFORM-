@@ -941,10 +941,10 @@ def _gives_a_finite_value_or_a_refusal(
 
 
 # Gate 3's F-39: a value an indicator carries on the way to its result is refused when it is
-# below a float's normal range but for zero. Each case but the review's RSI and MACD is refused by
-# one check alone, the one it names, and would give a value without it. The closes, but for the
-# gains' share's, are multiples of the smallest normal float, _M, or that float plus multiples
-# of the smallest float, _U.
+# below a float's normal range but for zero, whatever its sign (F-43). Each case but the review's
+# RSI and MACD is refused by one check alone, the one it names, and would give a value without it.
+# The closes, but for those of the gains' share, are sums of multiples of the smallest normal
+# float, _M, and of the smallest float, _U.
 _M, _U = sys.float_info.min, math.ulp(0.0)
 _BELOW_NORMAL: list[tuple[str, Callable[..., object], tuple[int, ...], list[float]]] = [
     ("a sum, the review's ATR", atr, (2,), [_M, _M + _U, _M + _U]),
@@ -975,6 +975,35 @@ _BELOW_NORMAL: list[tuple[str, Callable[..., object], tuple[int, ...], list[floa
     ("MACD's histogram", macd, (1, 3, 2), [n * _M for n in (7, 7, 5, 4)]),
     ("the first average true range", atr, (3,), [n * _M for n in (5, 6, 6, 6)]),
     ("a later average true range", atr, (2,), [n * _M for n in (10, 9, 8, 8, 11)]),
+    # Gate 3's F-43 and its class search: the share checked before it is scaled, the later
+    # average gain checked after its division, and each check that can see a negative value.
+    ("the gains' share, its RSI within the range", rsi, (2,), [1e8, 1e-300, 3e-300]),
+    (
+        "a later average gain, its numerator within the range",
+        rsi,
+        (2,),
+        [n * _M for n in (10, 8, 6, 7.5)],
+    ),
+    (
+        "a negative sum",
+        macd,
+        (1, 3, 2),
+        [5 * _M + 32 * _U, _M + 20 * _U, _M + 33 * _U, 5 * _M + 20 * _U],
+    ),
+    (
+        "a negative first exponential average",
+        macd,
+        (1, 2, 3),
+        [n * _M for n in (8, 5, 11, 2)],
+    ),
+    (
+        "a negative later exponential average",
+        macd,
+        (1, 3, 2),
+        [n * _M for n in (11, 1, 3, 3, 11, 4, 12)],
+    ),
+    ("a negative MACD line", macd, (1, 2, 2), [n * _M for n in (5, 4, 12, 3)]),
+    ("a negative MACD histogram", macd, (2, 3, 2), [n * _M for n in (3, 4, 12, 12)]),
     ("the review's RSI", rsi, (2,), [_M, _M + 3 * _U, _M + 2 * _U]),
     (
         "the review's MACD",
@@ -1020,6 +1049,23 @@ def test_an_exponential_average_whose_change_or_step_is_below_the_normal_range_i
         series([repr(close) for close in closes]), 2, now_ns=USE, limits=LIMITS
     ).value
     assert value == pytest.approx(float(average), rel=1e-15)
+
+
+def test_a_true_range_below_the_normal_range_is_read() -> None:
+    # Gate 3's F-43: a difference of two prices below a float's normal range is exact, and is read,
+    # though the sum and the average it enters are checked: true ranges of _U and 2 × _M give an
+    # ATR of (_U + 2 × _M) / 2, which a float rounds to _M.
+    bars = series([repr(close) for close in (_M, _M + _U, 3 * _M + _U)])
+    assert atr(bars, 2, now_ns=USE, limits=LIMITS).value == _M
+
+
+def test_a_simple_return_whose_ratio_is_below_the_normal_range_is_minus_one() -> None:
+    # Gate 3's F-46: the ratio of 1e-10 over 1e300 is below a float's normal range, but a simple
+    # return of -1 + 1e-310 is -1 to a float's precision, so it is given; a log return of it is not.
+    bars = series(["1e300", "1e-10"])
+    assert simple_return(bars, 1, now_ns=USE, limits=LIMITS).value == -1.0
+    with pytest.raises(CalculationRefused, match="ratio of prices"):
+        log_return(bars, 1, now_ns=USE, limits=LIMITS)
 
 
 def test_a_long_run_of_unchanged_closes_takes_wilder_s_averages_below_the_normal_range() -> (

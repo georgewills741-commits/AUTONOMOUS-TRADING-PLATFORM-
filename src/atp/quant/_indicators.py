@@ -5,21 +5,23 @@ This is the one module of the engine that computes in floats, and it builds no a
 reaches the platform only through the names the structure test lists for it, none of which
 builds one, so never `atp.numeric`, which alone builds amounts; and `atp.numeric.amount` and
 every amount field of a contract refuse a float. A bar's prices become floats as they are read
-(`_price`), each the float nearest its exact value, and a price outside a float's normal
-range, where a float holds it with fewer bits or not at all, is refused, as is such a ratio of
-prices (`_log_ratio`); sums are taken with `math.fsum`, rounded once. A value an indicator
+(`_price`), each the float nearest its exact value, and a price outside a float's normal range,
+where a float holds it with fewer bits or not at all, is refused, as is such a ratio of prices
+whose logarithm is taken (`_log_ratio`); a simple return whose ratio is below that range is -1,
+the return a float holds. Sums are taken with `math.fsum`, rounded once. A value an indicator
 carries on the way to its result is refused too when it falls below that range but for zero
 (`_normal`): each sum, each of Wilder's averages and each exponential average, the RSI's share
 of the gains, and MACD's line and histogram, since what follows from a value held with fewer
-bits need not be the definition's. The values within one step are not refused: the RSI's
-changes and the true ranges, differences of two prices, are exact even below that range, and an
-exponential average's change and step below it are rounded by at most half the last place of
-the smallest normal float, which leaves the average they give as precise as a float holds it.
-Over a long run of unchanged closes Wilder's averages shrink until they reach that range, after
-about a thousand such bars at a period of 2 and ten thousand at 14, and the RSI and the ATR are
-then refused. The results are the same for the same bars on the same platform; across platforms
-the last digits can differ (the Stage 2 plan's risks), so a result's evidence identifier
-digests its inputs and parameters, never its value.
+bits need not be the definition's. Such a value is refused whatever its sign, and even where it
+is exact, as Wilder's average can be at a period of 1. The values within one step are not
+refused: the RSI's changes and the true ranges, differences of two prices, are exact even below
+that range, and an exponential average's change and step below it are rounded by at most half
+the last place of the smallest normal float, which leaves the average they give as precise as a
+float holds it. Over a long run of unchanged closes Wilder's averages shrink until they reach
+that range, after about a thousand such bars at a period of 2 and ten thousand at 14, and the
+RSI and the ATR are then refused. The results are the same for the same bars on the same
+platform; across platforms the last digits can differ (the Stage 2 plan's risks), so a result's
+evidence identifier digests its inputs and parameters, never its value.
 
 Every indicator reads a series of `Validated` bars of one market and one interval, closed, in
 order, one per interval: anything else raises `TypeError` or `ValueError`. A series with bars
@@ -147,8 +149,8 @@ def _finite(value: float) -> float:
 
 
 def _normal(value: float) -> float:
-    """`value`, refused when it is not zero and below a float's normal range, where a float holds
-    it with fewer bits, so that what is computed from it need not be the definition's value."""
+    """`value`, refused when it is not zero and below a float's normal range, whatever its sign,
+    where a float holds it with fewer bits, so that what is computed from it need not be the definition's value."""
     if value != 0.0 and abs(value) < _SMALLEST_NORMAL:
         raise CalculationRefused(
             RefusalCause.UNDEFINED, "a value is below a float's normal range"

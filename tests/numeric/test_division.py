@@ -141,9 +141,11 @@ def test_a_zero_quotient_has_no_sign() -> None:
 
 
 @pytest.mark.parametrize("divisor", ["0", "-0", "0.000"])
-def test_a_zero_divisor_is_refused(divisor: str) -> None:
+@pytest.mark.parametrize("dividend", ["1", "0"])
+def test_a_zero_divisor_is_refused(dividend: str, divisor: str) -> None:
+    # Gate 3's F-46: zero over zero too.
     with pytest.raises(AmountError, match="divisor must not be zero"):
-        divide(amount("1"), amount(divisor), amount("0.01"), Rounding.TOWARD_ZERO)
+        divide(amount(dividend), amount(divisor), amount("0.01"), Rounding.TOWARD_ZERO)
 
 
 @pytest.mark.parametrize("increment", ["0", "-0.01"])
