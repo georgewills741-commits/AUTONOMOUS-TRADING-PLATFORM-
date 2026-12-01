@@ -18,6 +18,8 @@ from atp.config import (
     EnvironmentConfiguration,
     PortableConfiguration,
     Secret,
+    SecretDeclaration,
+    SecretKind,
 )
 from atp.contracts import Outcome
 from atp.storage import (
@@ -123,6 +125,19 @@ def test_the_password_comes_from_the_declared_server_secret_only(
     )
     with pytest.raises(StorageNotConfigured):
         Database(other, connect_timeout_seconds=5)
+    # A secret of the same name but another kind is not the database's password.
+    another_kind = Configuration(
+        portable=configuration.portable,
+        environment=configuration.environment,
+        secrets=(
+            (
+                SecretDeclaration(name=declaration.name, kind=SecretKind.AI),
+                Secret(database_server.password),
+            ),
+        ),
+    )
+    with pytest.raises(StorageNotConfigured):
+        Database(another_kind, connect_timeout_seconds=5)
     wrong = Configuration(
         portable=configuration.portable,
         environment=configuration.environment,
@@ -388,3 +403,43 @@ def test_one_transaction_runs_at_a_time(configuration: Configuration) -> None:
 
     asyncio.run(run())
     assert events == ["slow starts", "slow ends", "quick starts"]
+
+
+def test_a_server_that_never_answers_is_a_connection_failure(
+    database_server: DatabaseServer, database_name: str
+) -> None:
+    # A listener that accepts connections and never answers: the transaction's own time runs
+    # out while connecting, before anything was sent.
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        configuration = database_server.configuration(
+            database_name, port=listener.getsockname()[1]
+        )
+
+        async def run() -> tuple[str, object]:
+            database = Database(configuration, connect_timeout_seconds=30)
+            try:
+                return _read(await database.transaction(_noop, timeout_seconds=1))
+            finally:
+                await database.close()
+
+        assert asyncio.run(run()) == (
+            "FAILURE",
+            StorageFailure(FailureCause.CONNECTION_FAILED),
+        )
+
+
+def test_a_refusal_while_connecting_is_a_connection_failure_whatever_its_sqlstate(
+    configuration: Configuration, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # psycopg gives no SQLSTATE for a refused connection now; one that did would still mean
+    # that nothing was attempted.
+    async def refuse(*_arguments: object, **_options: object) -> Connection:
+        raise psycopg.errors.InvalidPassword("password authentication failed")
+
+    monkeypatch.setattr(psycopg.AsyncConnection, "connect", refuse)
+    assert _run(configuration, _noop) == (
+        "FAILURE",
+        StorageFailure(FailureCause.CONNECTION_FAILED, "28P01"),
+    )

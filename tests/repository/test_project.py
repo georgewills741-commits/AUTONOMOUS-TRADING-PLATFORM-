@@ -50,3 +50,14 @@ def test_every_package_of_the_platform_has_its_tests() -> None:
     assert packages
     for package in sorted(packages):
         assert any((ROOT / "tests" / package).glob("test_*.py")), package
+
+
+@pytest.mark.req("TEC-009")
+def test_the_workflow_pulls_the_database_image_the_tests_start() -> None:
+    from tests.conftest import TIMESCALEDB_IMAGE
+
+    workflow = (ROOT / ".github" / "workflows" / "checks.yml").read_text(
+        encoding="utf-8"
+    )
+    assert f"IMAGE: {TIMESCALEDB_IMAGE}\n" in workflow
+    assert workflow.index("Pull the database image") < workflow.index("- name: Tests")

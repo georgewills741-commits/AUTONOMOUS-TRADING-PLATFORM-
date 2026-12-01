@@ -96,6 +96,15 @@ ALLOWED_IMPORTS: dict[str, frozenset[str]] = {
 VALIDATED_CREATOR = "atp.marketdata._validation"
 # The package that alone may import CCXT (TEC-005; EXA-004, EXA-011).
 CCXT_OWNER = "atp.exchange"
+# The database drivers and the packages that alone may import them (TEC-006; the Stage 2 plan's
+# D4 and D6): PostgreSQL's driver in the storage module and the systems that keep tables, which
+# is SYS-02 now; DuckDB, for the archive, in SYS-02 only.
+DRIVER_OWNERS: dict[str, frozenset[str]] = {
+    "psycopg": frozenset({"atp.storage", "atp.marketdata"}),
+    "psycopg_binary": frozenset(),
+    "psycopg_c": frozenset(),
+    "duckdb": frozenset({"atp.marketdata"}),
+}
 # The names CCXT reads a venue credential from (its `requiredCredentials`).
 CCXT_CREDENTIALS = frozenset(
     {
@@ -938,6 +947,41 @@ def _imported_modules(
             yield node.args[0].value, ()
 
 
+def import_cycles(allowed: dict[str, frozenset[str]]) -> list[str]:
+    """The modules that can reach themselves through the allowed imports: a cycle would let two
+    modules import each other through a third (Gate 3's J-08 at checkpoint A)."""
+
+    def reaches(start: str, target: str) -> bool:
+        seen: set[str] = set()
+        waiting = list(allowed.get(start, ()))
+        while waiting:
+            module = waiting.pop()
+            if module == target:
+                return True
+            if module not in seen:
+                seen.add(module)
+                waiting.extend(allowed.get(module, ()))
+        return False
+
+    return sorted(module for module in allowed if reaches(module, module))
+
+
+def driver_findings(source_root: Path) -> list[str]:
+    """Imports of a database driver outside the packages `DRIVER_OWNERS` gives it, in any form
+    an import takes, `importlib` included."""
+    findings: list[str] = []
+    for path in _python_files(source_root / "atp"):
+        module = _module_of(path, source_root)
+        package = ".".join(module.split(".")[:2])
+        for imported, _names in _imported_modules(
+            _parse(path), module, path.name == "__init__.py"
+        ):
+            driver = imported.split(".")[0]
+            if driver in DRIVER_OWNERS and package not in DRIVER_OWNERS[driver]:
+                findings.append(f"{module}: imports {imported}")
+    return findings
+
+
 def import_findings(source_root: Path) -> list[str]:
     """Imports between platform modules that the allowed directions do not permit."""
     findings: list[str] = []
@@ -1439,6 +1483,42 @@ def test_only_the_market_data_system_creates_validated_data() -> None:
 
 
 @pytest.mark.req("TEC-008")
+def test_the_allowed_imports_form_no_cycle() -> None:
+    assert import_cycles(ALLOWED_IMPORTS) == []
+
+
+def test_the_cycle_finder_finds_planted_cycles() -> None:
+    assert import_cycles({"a": frozenset({"b"}), "b": frozenset({"a"})}) == ["a", "b"]
+    assert import_cycles(
+        {"a": frozenset({"b"}), "b": frozenset({"c"}), "c": frozenset({"a"})}
+    ) == ["a", "b", "c"]
+    assert import_cycles({"a": frozenset({"b"}), "b": frozenset()}) == []
+
+
+@pytest.mark.req("TEC-006")
+def test_the_database_drivers_are_imported_only_where_storage_is() -> None:
+    assert driver_findings(SOURCE_ROOT) == []
+
+
+@pytest.mark.parametrize(
+    ("module", "planted"),
+    [
+        ("quant", "import psycopg\n"),
+        ("config", "from psycopg import sql\n"),
+        ("storage", "import duckdb\n"),
+        ("exchange", "import importlib\nimportlib.import_module('duckdb')\n"),
+        ("health", "import psycopg_binary\n"),
+    ],
+)
+def test_the_driver_scanner_finds_planted_samples(
+    copy_of_source: Path, module: str, planted: str
+) -> None:
+    (copy_of_source / "atp" / module / "planted.py").write_text(
+        planted, encoding="utf-8"
+    )
+    assert driver_findings(copy_of_source)
+
+
 def test_every_platform_module_has_an_import_rule() -> None:
     modules = {path.name for path in (SOURCE_ROOT / "atp").iterdir() if path.is_dir()}
     modules.discard("__pycache__")

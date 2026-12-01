@@ -215,7 +215,9 @@ def row_of(table: Table, document: _Json) -> tuple[object, ...]:
                 for level in cast("list[object]", value)
             ]
         elif column.kind is ColumnKind.JSON:
-            value = json.dumps(value, ensure_ascii=True, allow_nan=False)
+            value = json.dumps(
+                value, ensure_ascii=True, allow_nan=False, separators=(",", ":")
+            )
         row.append(value)
     return tuple(row)
 

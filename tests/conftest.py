@@ -64,6 +64,16 @@ class DatabaseServer:
             autocommit=True,
         )
 
+    def connect(self, database: str) -> psycopg.Connection[tuple[object, ...]]:
+        """A connection of another session to `database`, in a transaction."""
+        return psycopg.connect(
+            host=self.host,
+            port=self.port,
+            user=self.user,
+            password=self.password,
+            dbname=database,
+        )
+
     def configuration(self, database: str, *, port: int | None = None) -> Configuration:
         """A testing environment's configuration of `database` on this server, or on another
         port, with the password as its declared server secret."""

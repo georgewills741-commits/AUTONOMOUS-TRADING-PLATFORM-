@@ -6,11 +6,16 @@ import json
 
 import pytest
 
+from atp.contracts import VENUE_PATTERN as KERNEL_VENUE_PATTERN
 from atp.contracts import Contract, ContractError
+from atp.contracts import InstrumentType as KernelInstrumentType
 from atp.marketdata import (
+    VENUE_PATTERN,
     BookSnapshot,
     BookUpdate,
+    DataGap,
     FundingRate,
+    InstrumentType,
     MarketMetadata,
     MarketRef,
     OhlcvBar,
@@ -137,6 +142,18 @@ VALID: dict[type[Contract], dict[str, object]] = {
         "content_sha256": EVIDENCE,
         "content_length": 512,
     },
+    DataGap: {
+        "gap_id": "0123456789abcdef0123456789abcdef",
+        "record_kind": "validated-item",
+        "venue": "example",
+        "market": SPOT,
+        "stream": "trades",
+        "cause": "shed",
+        "records": 3,
+        "first_receive_time_ns": RECEIVE_TIME,
+        "last_receive_time_ns": RECEIVE_TIME + 5,
+        "recorded_time_ns": RECEIVE_TIME + 9,
+    },
 }
 
 # Each contract's amounts, and where they are inside it.
@@ -168,6 +185,7 @@ TIMES: dict[type[Contract], tuple[str, ...]] = {
     QualityAssessment: ("assessed_time_ns", "age_ns"),
     QuarantineRecord: ("quarantined_time_ns",),
     UntranslatableInput: ("receive_time_ns",),
+    DataGap: ("first_receive_time_ns", "last_receive_time_ns", "recorded_time_ns"),
 }
 
 
@@ -324,6 +342,8 @@ def test_a_malformed_market_identifier_is_refused(
 def test_a_malformed_evidence_identifier_is_refused(bad: str) -> None:
     for contract, valid in VALID.items():
         field = "content_sha256" if contract is UntranslatableInput else "evidence_id"
+        if field not in valid:
+            continue  # a gap names records by kind and market, not one item
         with pytest.raises(ContractError) as error:
             contract.from_json(_with(valid, (field,), bad))
         assert _types(error) == ["string_pattern_mismatch"]
@@ -457,3 +477,49 @@ def test_a_quarantine_record_s_refused_field_is_reported_alone(
     with pytest.raises(ContractError) as refused:
         QuarantineRecord.from_json(json.dumps(data))
     assert _types(refused) == ["string_pattern_mismatch"]
+
+
+@pytest.mark.parametrize(
+    ("changes", "error"),
+    [
+        ({"market": None}, "market_for_record"),
+        ({"stream": "venue-status"}, "market_for_record"),
+        ({"record_kind": "untranslatable-input"}, "market_for_record"),
+        ({"market": {**SPOT, "venue": "other"}}, "market_venue"),
+        ({"last_receive_time_ns": RECEIVE_TIME - 1}, "receive_time_order"),
+        ({"records": 0}, "greater_than_equal"),
+        ({"gap_id": "not-a-key"}, None),
+    ],
+)
+@pytest.mark.req("MKD-007")
+def test_a_gap_names_its_market_exactly_for_items_and_its_times_in_order(
+    changes: dict[str, object], error: str | None
+) -> None:
+    with pytest.raises(ContractError) as refused:
+        DataGap.from_json(json.dumps({**VALID[DataGap], **changes}))
+    if error is not None:
+        assert error in _types(refused)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"market": None, "stream": "venue-status"},
+        {"market": None, "record_kind": "untranslatable-input"},
+        {"market": None, "record_kind": "quarantined-item", "stream": "venue-status"},
+        {"record_kind": "quarantined-item"},
+        {"last_receive_time_ns": RECEIVE_TIME},
+    ],
+)
+@pytest.mark.req("MKD-007")
+def test_a_gap_without_a_market_is_of_a_venue_s_status_or_untranslatable_input(
+    changes: dict[str, object],
+) -> None:
+    DataGap.from_json(json.dumps({**VALID[DataGap], **changes}))
+
+
+def test_the_market_data_names_are_the_kernel_s() -> None:
+    # Moved into the kernel so that atp.config imports no system's module (J-08); the
+    # market-data module gives the same objects.
+    assert InstrumentType is KernelInstrumentType
+    assert VENUE_PATTERN is KERNEL_VENUE_PATTERN

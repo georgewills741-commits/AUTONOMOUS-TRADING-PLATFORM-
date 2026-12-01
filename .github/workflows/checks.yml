@@ -92,5 +92,22 @@ jobs:
       - name: Types of the documentation tools
         run: uv run --locked mypy --config-file tools/docs/mypy.ini
 
+      - name: Pull the database image by its digest
+        # The tests start PostgreSQL 16 with TimescaleDB from this image (the Stage 2 plan's U6, D6,
+        # and D12), and name the same digest (tests/conftest.py). Docker Hub refuses pulls past
+        # its limit for clients without an account; Google's public mirror of Docker Hub serves
+        # the same image under the same digest (the Stage 2 record, "Checkpoint A: environment
+        # readiness"), so the daemon is given that mirror if the first pull fails.
+        env:
+          IMAGE: timescale/timescaledb@sha256:2f87efeaec6fbdd3ba4a6993b921c05d069cd8e980792cb23c7c5f32a6fe68a7
+        run: |
+          if ! docker pull --quiet "$IMAGE"; then
+            current=$(sudo cat /etc/docker/daemon.json 2>/dev/null || true)
+            [ -n "$current" ] || current='{}'
+            echo "$current" | jq '. + {"registry-mirrors": ["https://mirror.gcr.io"]}' | sudo tee /etc/docker/daemon.json > /dev/null
+            sudo systemctl restart docker
+            docker pull --quiet "$IMAGE"
+          fi
+
       - name: Tests
         run: uv run --locked pytest
