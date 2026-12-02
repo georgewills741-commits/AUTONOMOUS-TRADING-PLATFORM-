@@ -169,12 +169,15 @@ def test_a_component_s_migrations_are_numbered_from_one_and_declared(
         "UPDATE sample SET n = 0;",
         "delete from sample;",
         "MERGE INTO sample USING sample_two ON true WHEN MATCHED THEN DELETE;",
+        "MERGE INTO sample USING sample_two ON true WHEN MATCHED THEN DO NOTHING;",
         "TRUNCATE sample;",
         "DROP TABLE sample;",
         "ALTER TABLE sample DROP COLUMN n;",
         "ALTER TABLE sample ALTER COLUMN n TYPE bigint;",
         "ALTER TABLE sample ALTER COLUMN n SET DATA TYPE bigint;",
         "INSERT INTO sample VALUES (1) ON CONFLICT DO UPDATE SET n = 2;",
+        "SELECT drop_chunks('sample', older_than => 10);",
+        "SELECT add_retention_policy('sample', drop_after => 10);",
     ],
 )
 def test_a_migration_that_keeps_rows_holds_no_statement_that_rewrites_them(

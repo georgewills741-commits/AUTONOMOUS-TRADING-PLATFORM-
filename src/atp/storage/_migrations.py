@@ -6,11 +6,12 @@ A component's migrations are SQL files in its package's `migrations` directory, 
 it keeps the rows already stored (`-- atp-migration: keeps-rows`) or rewrites them
 (`-- atp-migration: rewrites-rows`: it changes, moves, or deletes stored rows, or changes a
 column's type). A file that declares it keeps stored rows is refused if, outside its comments
-and its string constants, it holds `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE`, `DROP`, or
-`ALTER ... TYPE`. The check reads words and does not parse SQL: such a word in a function's
-dollar-quoted body is refused too, and a string with backslash escapes (`E'...'`) is read as a
-standard one, so a migration that needs either declares that it rewrites stored rows, as one
-that rewrites them must. Migrations only move forward: none is changed once applied, and none
+and its string constants, it holds `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE`, `DROP`,
+`ALTER ... TYPE`, or TimescaleDB's `drop_chunks` or `add_retention_policy`. The check reads
+words and does not parse SQL: such a word in a function's dollar-quoted body is refused too,
+and a string with backslash escapes (`E'...'`) is read as a standard one, so a migration that
+needs either declares that it rewrites stored rows, as one that rewrites them must. A statement
+built at run time, or another function that changes stored rows, is caught in review. Migrations only move forward: none is changed once applied, and none
 is undone; a correction is a new migration.
 
 `migrate` applies, in one transaction, every migration not yet applied: `atp.storage`'s own
@@ -57,9 +58,11 @@ _COMPONENT: Final = re.compile(r"[a-z][a-z0-9_]*", flags=re.ASCII)
 _FILE: Final = re.compile(r"([0-9]{4})_([a-z0-9]+(?:_[a-z0-9]+)*)\.sql", flags=re.ASCII)
 _KEEPS_ROWS: Final = b"-- atp-migration: keeps-rows\n"
 # What a migration that keeps stored rows may not hold outside its comments and its standard
-# string constants: statements that change, move, or delete stored rows, or a column's type.
+# string constants: statements that change, move, or delete stored rows, or a column's type,
+# and TimescaleDB's functions that drop days of rows, at once or by a policy.
 _REWRITING: Final = re.compile(
-    rb"\b(?:UPDATE|DELETE|MERGE|TRUNCATE|DROP)\b|\bALTER\b[^;]*\bTYPE\b",
+    rb"\b(?:UPDATE|DELETE|MERGE|TRUNCATE|DROP|DROP_CHUNKS|ADD_RETENTION_POLICY)\b"
+    rb"|\bALTER\b[^;]*\bTYPE\b",
     flags=re.ASCII | re.IGNORECASE,
 )
 _NOT_STATEMENTS: Final = re.compile(
