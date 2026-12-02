@@ -9243,7 +9243,7 @@ MUTATIONS: list[Mutation] = [
         "S2-U6 a record written again after an uncertain commit not marked uncertain",
         "src/atp/marketdata/_store.py",
         "            if entry.uncertain is None:\n                entry.uncertain = uncertain\n",
-        "",
+        "            pass\n",
         TESTS,
     ),
     Mutation(
@@ -9341,7 +9341,7 @@ MUTATIONS: list[Mutation] = [
         "S2-U6 a migration's dollar-quoted bodies read with the rest",
         "src/atp/storage/_migrations.py",
         '    rb"|\\$(?P<tag>(?:[A-Za-z_\\x80-\\xff][A-Za-z0-9_\\x80-\\xff]*)?)\\$(?P<body>.*?)\\$(?P=tag)\\$",\n',
-        "",
+        '    rb"|(?!)(?P<tag>)(?P<body>)",\n',
         TESTS,
     ),
     Mutation(
