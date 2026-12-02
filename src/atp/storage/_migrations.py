@@ -6,13 +6,15 @@ A component's migrations are SQL files in its package's `migrations` directory, 
 it keeps the rows already stored (`-- atp-migration: keeps-rows`) or rewrites them
 (`-- atp-migration: rewrites-rows`: it changes, moves, or deletes stored rows, or changes a
 column's type). A file that declares it keeps stored rows is refused if, outside its comments,
-its string constants (backslash escapes in `E'...'` included), and its quoted identifiers, as
-PostgreSQL reads them, it holds `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE`, `DROP`,
-`ALTER ... TYPE`, or TimescaleDB's `drop_chunks` or `add_retention_policy`. The check reads
-words and does not parse SQL: a dollar-quoted body, a function's or a string's, is read the same
-way on its own, so such a word in it is refused too, and a migration that needs one declares
-that it rewrites stored rows, as one that rewrites them must. A statement built at run time, or
-another function that changes stored rows, is caught in review. Migrations only move forward:
+its string constants, and its quoted identifiers, read as PostgreSQL's lexer reads them (block
+comments nest, a name runs on through `$`, a line comment ends at a carriage return too, and an
+`E` that is a whole name opens a string with backslash escapes), it holds `UPDATE`, `DELETE`,
+`MERGE`, `TRUNCATE`, `DROP`, `ALTER ... TYPE`, or TimescaleDB's `drop_chunks` or
+`add_retention_policy`. The check reads words and does not parse SQL: a dollar-quoted body, a
+function's or a string's, is read the same way on its own, so such a word in it is refused too,
+and a migration that needs one declares that it rewrites stored rows, as one that rewrites them
+must; anything left open is read as statements from where it opens. A statement built at run
+time, or another function that changes stored rows, is caught in review. Migrations only move forward:
 none is changed once applied, and none is undone; a correction is a new migration.
 
 `migrate` applies, in one transaction, every migration not yet applied: `atp.storage`'s own
@@ -66,18 +68,16 @@ _REWRITING: Final = re.compile(
     rb"|\bALTER\b[^;]*\bTYPE\b",
     flags=re.ASCII | re.IGNORECASE,
 )
-# What a migration holds besides statements, as PostgreSQL reads them: its comments, its
-# string constants (an `E` before one, not ending a name, takes backslash escapes), its quoted
-# identifiers, and its dollar-quoted bodies, whose text `_statements` reads on its own.
-_NOT_STATEMENTS: Final = re.compile(
-    rb"--[^\n]*"
-    rb"|/\*.*?\*/"
-    rb"|(?<![A-Za-z0-9_$\x80-\xff])[Ee]'(?:[^'\\]|\\.|'')*'"
-    rb"|'(?:[^']|'')*'"
-    rb'|"(?:[^"]|"")*"'
-    rb"|\$(?P<tag>(?:[A-Za-z_\x80-\xff][A-Za-z0-9_\x80-\xff]*)?)\$(?P<body>.*?)\$(?P=tag)\$",
-    flags=re.DOTALL,
-)
+# PostgreSQL's lexical rules, as far as the keeps-rows check needs them: a name (a keyword
+# included) runs on through digits and `$`, so a dollar quote opens only where no name runs into
+# it; a line comment ends at a line feed or a carriage return; a block comment nests; a string
+# doubles its quote, and one opened by an `E` that is a whole name also takes backslash escapes.
+_NAME: Final = re.compile(rb"[A-Za-z_\x80-\xff][A-Za-z0-9_$\x80-\xff]*")
+_LINE_COMMENT: Final = re.compile(rb"--[^\n\r]*")
+_STRING: Final = re.compile(rb"'(?:[^']|'')*'")
+_ESCAPE_STRING: Final = re.compile(rb"'(?:[^'\\]|\\.|'')*'", flags=re.DOTALL)
+_QUOTED_NAME: Final = re.compile(rb'"(?:[^"]|"")*"')
+_DOLLAR_TAG: Final = re.compile(rb"\$(?:[A-Za-z_\x80-\xff][A-Za-z0-9_\x80-\xff]*)?\$")
 _REWRITES_ROWS: Final = b"-- atp-migration: rewrites-rows\n"
 # The key of the transaction-level advisory lock that runs one migration at a time.
 _LOCK_KEY: Final = 0x6174_706D_6967  # "atpmig"
@@ -111,14 +111,72 @@ rows, are applied; it returns only once the backup exists, and raises otherwise.
 
 
 def _statements(data: bytes) -> bytes:
-    """A migration's text without what `_NOT_STATEMENTS` matches; a dollar-quoted body is read
-    the same way, on its own, and kept, so its words are read as statements too."""
+    """A migration's text as PostgreSQL reads its statements: its comments, string constants,
+    and quoted identifiers left out, and a dollar-quoted body read the same way, on its own,
+    and kept, so its words are read as statements too. Anything left open (a comment, a string,
+    a quoted identifier, or a dollar quote, which PostgreSQL refuses) is kept as it is, from
+    where it opens: its words are read as statements."""
+    kept = bytearray()
+    at = 0
+    while at < len(data):
+        found: re.Match[bytes] | None
+        if data.startswith(b"/*", at):
+            end = _comment_end(data, at)
+            if end is None:
+                return bytes(kept + data[at:])
+            kept += b" "
+            at = end
+        elif (found := _LINE_COMMENT.match(data, at)) is not None:
+            kept += b" "
+            at = found.end()
+        elif (found := _NAME.match(data, at)) is not None:
+            if found.group() in {b"E", b"e"} and data.startswith(b"'", found.end()):
+                string = _ESCAPE_STRING.match(data, found.end())
+                if string is None:
+                    return bytes(kept + data[at:])
+                kept += b" "
+                at = string.end()
+            else:
+                kept += found.group()
+                at = found.end()
+        elif data.startswith(b"'", at):
+            if (found := _STRING.match(data, at)) is None:
+                return bytes(kept + data[at:])
+            kept += b" "
+            at = found.end()
+        elif data.startswith(b'"', at):
+            if (found := _QUOTED_NAME.match(data, at)) is None:
+                return bytes(kept + data[at:])
+            kept += b" "
+            at = found.end()
+        elif (found := _DOLLAR_TAG.match(data, at)) is not None:
+            close = data.find(found.group(), found.end())
+            if close == -1:
+                return bytes(kept + data[at:])
+            kept += b" " + _statements(data[found.end() : close]) + b" "
+            at = close + len(found.group())
+        else:
+            kept += data[at : at + 1]
+            at += 1
+    return bytes(kept)
 
-    def kept(found: re.Match[bytes]) -> bytes:
-        body = found.group("body")
-        return b" " if body is None else b" " + _statements(body) + b" "
 
-    return _NOT_STATEMENTS.sub(kept, data)
+def _comment_end(data: bytes, at: int) -> int | None:
+    """Where the block comment that opens at `at` ends, the comments nested in it included;
+    None when it is never closed."""
+    depth = 0
+    while at < len(data):
+        if data.startswith(b"/*", at):
+            depth += 1
+            at += 2
+        elif data.startswith(b"*/", at):
+            depth -= 1
+            at += 2
+            if depth == 0:
+                return at
+        else:
+            at += 1
+    return None
 
 
 def load_migrations(component: str, package: str) -> tuple[Migration, ...]:

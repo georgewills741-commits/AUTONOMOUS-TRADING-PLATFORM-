@@ -734,6 +734,45 @@ def test_an_archive_already_written_is_kept_only_if_it_is_the_day_s_rows(
     assert trades == 3
 
 
+class _KeptOpen:
+    """A DuckDB connection whose `close` leaves it open, so that a test can read it after."""
+
+    def __init__(self, connection: duckdb.DuckDBPyConnection) -> None:
+        self.connection = connection
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self.connection, name)
+
+    def close(self) -> None:
+        return None
+
+
+@pytest.mark.req("MKD-007")
+def test_the_archive_s_duckdb_fetches_no_extension(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    opened: list[duckdb.DuckDBPyConnection] = []
+    connect = duckdb.connect
+
+    def keeping(*arguments: object, **settings: object) -> _KeptOpen:
+        connection = connect(*arguments, **settings)  # type: ignore[arg-type]
+        opened.append(connection)
+        return _KeptOpen(connection)
+
+    monkeypatch.setattr(duckdb, "connect", keeping)
+    not_an_archive = tmp_path / "x.parquet"
+    not_an_archive.write_bytes(b"not a parquet file")
+    with pytest.raises((ArchiveRefused, duckdb.Error)):
+        read_archive(not_an_archive, Trade)
+    (connection,) = opened
+    settings = connection.execute(
+        "SELECT current_setting('autoinstall_known_extensions'),"
+        " current_setting('autoload_known_extensions')"
+    ).fetchone()
+    connection.close()
+    assert settings == (False, False)
+
+
 @pytest.mark.req("MKD-007")
 def test_an_archive_file_is_read_only_in_its_own_form(
     configuration: Configuration, tmp_path: Path

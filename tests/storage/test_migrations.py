@@ -200,6 +200,18 @@ def test_a_component_s_migrations_are_numbered_from_one_and_declared(
             "CREATE FUNCTION f() RETURNS void LANGUAGE sql"
             " AS $body$ DELETE FROM sample $body$;"
         ),
+        # Block comments nest; a name runs on through `$`, a number does not.
+        "/* a /* b */ ' */ DELETE FROM sample; -- '",
+        "SELECT 1 AS x$$; SELECT '$$'; DELETE FROM sample; SELECT 'a';",
+        "SELECT 1$$'$$; DELETE FROM sample; SELECT 'x';",
+        # A line comment ends at a carriage return too.
+        "-- a note\rDELETE FROM sample;",
+        # Whatever is left open is read as statements.
+        "/* never closed DELETE FROM sample;",
+        "SELECT 'never closed; DELETE FROM sample;",
+        'SELECT "never closed; DELETE FROM sample;',
+        "SELECT E'never closed; DELETE FROM sample;",
+        "SELECT $q$ never closed; DELETE FROM sample;",
     ],
 )
 def test_a_migration_that_keeps_rows_holds_no_statement_that_rewrites_them(
@@ -224,6 +236,8 @@ def test_words_in_a_migration_s_comments_and_strings_are_not_statements(
         + "CREATE TABLE sample (n integer, updated_at bigint, drops integer);\n"
         + "COMMENT ON TABLE sample IS 'a book-update, a DROP, and it''s DELETE';\n"
         + 'CREATE TABLE "drop" (n integer);\n'
+        + "/* outer /* inner DELETE */ still a comment, DROP */\n"
+        + "CREATE TABLE a$b (n integer);\n"
         + "COMMENT ON TABLE sample IS E'no \\'DELETE\\' here';\n"
     }
     (migration,) = load_migrations("sample", _package(tmp_path, monkeypatch, files))

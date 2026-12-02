@@ -33,7 +33,9 @@ from pathlib import Path
 
 from mutations import MUTATIONS, SCANNER, SELFTEST, TESTS, TYPES, Mutation
 
-_TIME_LIMIT = 900  # seconds per check run
+# Seconds per check run: twice the slowest whole suite seen under load (18 minutes, with the
+# database's tests), so that a run is stopped only when it hangs.
+_TIME_LIMIT = 1800
 
 _PYTEST = ["pytest", "-q", "-x", "-p", "no:cacheprovider"]
 CHECKS: dict[str, list[str]] = {
