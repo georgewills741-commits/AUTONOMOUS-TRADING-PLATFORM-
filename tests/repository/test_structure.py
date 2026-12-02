@@ -274,6 +274,7 @@ CONTRACT_BUILDERS = frozenset({"from_json", "from_python"})
 TEXT_OF_A_VALUE = frozenset({"str", "repr", "format", "ascii"})
 AMOUNT_BUILDERS = frozenset({"amount", "amount_from_toml"})
 PYDANTIC_MODELS = frozenset({"BaseModel", "RootModel"})
+PYDANTIC_PACKAGES = frozenset({"pydantic", "pydantic_core"})
 PYDANTIC_VALIDATORS = frozenset({"validate_call", "TypeAdapter", "create_model"})
 # What a module outside atp.contracts may import from Pydantic, to declare a contract's fields
 # (`ValidationInfo` types a cross-field check's argument; `ValidationError` is what building a
@@ -713,7 +714,9 @@ def pydantic_findings(source_root: Path) -> list[str]:
     `validate_call`, or a `TypeAdapter` would build values, `Decimal` from a float included,
     without the contract kernel's strictness and redaction. Outside `atp.contracts`, Pydantic
     is therefore imported only by name, and only the names in `PYDANTIC_ALLOWED`: no
-    `import pydantic`, no import from its submodules, and nothing from `pydantic_core`.
+    `import pydantic`, no import from its submodules, and nothing from `pydantic_core`. An
+    import function given one of them by a constant, by position or as `name`, is a finding
+    too (`_named_module`); a module named only at run time is caught in review.
     """
     findings: list[str] = []
     for path in _python_files(source_root):
@@ -724,15 +727,13 @@ def pydantic_findings(source_root: Path) -> list[str]:
         import_functions = _import_functions(tree)
         for node in ast.walk(tree):
             where = f"{path.relative_to(source_root)}:{getattr(node, 'lineno', 0)}"
-            if (
-                isinstance(node, ast.Call)
-                and _called_name(node) in import_functions
-                and node.args
-                and isinstance(node.args[0], ast.Constant)
-                and isinstance(node.args[0].value, str)
-                and node.args[0].value.split(".")[0] in {"pydantic", "pydantic_core"}
-            ):
-                findings.append(f"{where}: {node.args[0].value} imported by name")
+            named = (
+                _named_module(node)
+                if isinstance(node, ast.Call) and _called_name(node) in import_functions
+                else None
+            )
+            if named is not None and named.split(".")[0] in PYDANTIC_PACKAGES:
+                findings.append(f"{where}: {named} imported by name")
             if isinstance(node, ast.ClassDef):
                 for listed in node.bases:
                     base = listed.value if isinstance(listed, ast.Subscript) else listed
@@ -2162,6 +2163,9 @@ def test_a_float_type_hint_or_check_is_not_a_finding(copy_of_source: Path) -> No
         "from atp.contracts._model import BaseModel\nclass T(BaseModel):\n    x: int\n",
         "import importlib\nm = importlib.import_module('pydantic')\n",
         "from importlib import import_module as load\nm = load('pydantic.dataclasses')\n",
+        "import importlib\nm = importlib.import_module(name='pydantic')\n",
+        "m = __import__(name='pydantic_core')\n",
+        "import pkgutil\nm = pkgutil.resolve_name('pydantic:BaseModel')\n",
     ],
 )
 def test_the_pydantic_scanner_finds_planted_samples(

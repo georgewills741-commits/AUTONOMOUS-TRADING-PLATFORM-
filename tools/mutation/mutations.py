@@ -2141,8 +2141,8 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "T structure: import_module of pydantic missed",
         "tests/repository/test_structure.py",
-        '                and node.args[0].value.split(".")[0] in {"pydantic", "pydantic_core"}\n',
-        "                and False\n",
+        '            if named is not None and named.split(".")[0] in PYDANTIC_PACKAGES:\n',
+        "            if False:\n",
         TESTS,
     ),
     Mutation(
