@@ -96,13 +96,22 @@ ALLOWED_IMPORTS: dict[str, frozenset[str]] = {
 VALIDATED_CREATOR = "atp.marketdata._validation"
 # The package that alone may import CCXT (TEC-005; EXA-004, EXA-011).
 CCXT_OWNER = "atp.exchange"
-# The database drivers and the packages that alone may import them (TEC-006; the Stage 2 plan's
-# D4 and D6): PostgreSQL's driver in the storage module and the systems that keep tables, which
-# is SYS-02 now; DuckDB, for the archive, in SYS-02 only.
+# The database drivers and stores, and the packages that alone may import them (TEC-006; the
+# Stage 2 plan's D4 and D6; master execution constitution §27): PostgreSQL's driver in the
+# storage module and the systems that keep tables, which is SYS-02 now; DuckDB, for the archive,
+# in SYS-02 only; and none of the other drivers, pools, toolkits, or file stores that a module
+# could open a second database with.
 DRIVER_OWNERS: dict[str, frozenset[str]] = {
     "psycopg": frozenset({"atp.storage", "atp.marketdata"}),
     "psycopg_binary": frozenset(),
     "psycopg_c": frozenset(),
+    "psycopg_pool": frozenset(),
+    "psycopg2": frozenset(),
+    "asyncpg": frozenset(),
+    "sqlalchemy": frozenset(),
+    "sqlite3": frozenset(),
+    "dbm": frozenset(),
+    "shelve": frozenset(),
     "duckdb": frozenset({"atp.marketdata"}),
 }
 # The names CCXT reads a venue credential from (its `requiredCredentials`).
@@ -349,11 +358,28 @@ def _subscript_of(subscript: ast.Subscript, names: set[str]) -> bool:
 
 
 def _import_functions(tree: ast.Module) -> set[str]:
-    """Names that import a module named by a string: `import_module`, under any name it is
-    imported as, and `__import__`."""
-    return {"import_module", "__import__"} | _imported_names(
-        tree, "importlib", "import_module"
+    """Names that import a module named by a string: `import_module` and `resolve_name`
+    (`pkgutil`'s), under any name each is imported as, and `__import__`."""
+    return (
+        {"import_module", "__import__", "resolve_name"}
+        | _imported_names(tree, "importlib", "import_module")
+        | _imported_names(tree, "pkgutil", "resolve_name")
     )
+
+
+def _named_module(node: ast.Call) -> str | None:
+    """The module a call of an import function names by a constant, given first or as its
+    `name` keyword (for `resolve_name`, the part before a colon); None for any other name."""
+    given = (
+        node.args[0]
+        if node.args
+        else next(
+            (keyword.value for keyword in node.keywords if keyword.arg == "name"), None
+        )
+    )
+    if isinstance(given, ast.Constant) and isinstance(given.value, str):
+        return given.value.split(":")[0]
+    return None
 
 
 def _type_use_only(
@@ -761,11 +787,18 @@ def pydantic_findings(source_root: Path) -> list[str]:
 DAY_DIVISION_MODULE = "atp.marketdata._archive"
 DAY_DIVISOR = "DAY_NS"
 DAY_LENGTH_NS = 86_400_000_000_000
+# Builtins that bind or reach a name computed at run time: in `DAY_DIVISION_MODULE` they, and
+# every dunder, could rebind `DAY_NS` or reach `divmod` where the scanner does not look.
+DAY_DYNAMIC = FLOAT_DYNAMIC | frozenset({"setattr", "delattr"})
+# The dunders it may name, as an attribute only: a class's name, which it reports for an error.
+DAY_DUNDER_ATTRIBUTES = frozenset({"__name__"})
 
 
 def _day_divisor_bindings(tree: ast.Module) -> list[ast.AST]:
-    """Every binding of `DAY_DIVISOR` in a module, in any form: an assignment or deletion, a
-    parameter, an import's name, an exception's or a pattern's name, or a definition's."""
+    """Every binding of `DAY_DIVISOR` that a module makes by its name: an assignment or
+    deletion, a parameter, an import's name, an exception's or a pattern's name (a mapping
+    pattern's rest included), a type parameter's, or a definition's. A binding by a name
+    computed at run time is refused by `day_division_findings` in other ways, or in review."""
     return [
         node
         for node in ast.walk(tree)
@@ -776,6 +809,7 @@ def _day_divisor_bindings(tree: ast.Module) -> list[ast.AST]:
         )
         or (isinstance(node, ast.arg) and node.arg == DAY_DIVISOR)
         or (isinstance(node, ast.alias) and (node.asname or node.name) == DAY_DIVISOR)
+        or (isinstance(node, ast.MatchMapping) and node.rest == DAY_DIVISOR)
         or (
             isinstance(
                 node,
@@ -784,11 +818,31 @@ def _day_divisor_bindings(tree: ast.Module) -> list[ast.AST]:
                 | ast.MatchStar
                 | ast.FunctionDef
                 | ast.AsyncFunctionDef
-                | ast.ClassDef,
+                | ast.ClassDef
+                | ast.TypeVar
+                | ast.ParamSpec
+                | ast.TypeVarTuple,
             )
             and node.name == DAY_DIVISOR
         )
     ]
+
+
+def _in_all(node: ast.AST, parents: dict[ast.AST, ast.AST]) -> bool:
+    """Whether a node is an entry of a module's `__all__`: an element of the list or tuple
+    assigned, or added, to it."""
+    sequence = parents.get(node)
+    statement = parents.get(sequence) if sequence is not None else None
+    targets = (
+        statement.targets
+        if isinstance(statement, ast.Assign)
+        else [statement.target]
+        if isinstance(statement, ast.AnnAssign | ast.AugAssign)
+        else []
+    )
+    return isinstance(sequence, ast.List | ast.Tuple) and any(
+        isinstance(target, ast.Name) and target.id == "__all__" for target in targets
+    )
 
 
 def day_division_findings(source_root: Path) -> list[str]:
@@ -796,8 +850,13 @@ def day_division_findings(source_root: Path) -> list[str]:
     length of a day: the one division its admission allows. Only `//`, `%`, their augmented
     forms, and a call of `divmod` are allowed, each by `DAY_NS`; `divmod` named in any other way
     (handed on, or reached as an attribute and not called), the `operator` module's division,
-    and a context's `divide_int` are findings whatever they divide by, and so is `DAY_NS` bound
-    anywhere but once, at module level, to a day's length in nanoseconds."""
+    a context's `divide_int`, a shift, and `int` called on a true division are findings whatever
+    they divide by. So are a star import there, every builtin of `DAY_DYNAMIC` and every dunder
+    named there (as a name or an attribute; `DAY_DUNDER_ATTRIBUTES` as an attribute only), and `DAY_NS` bound by its name anywhere but once,
+    at module level, to a day's length in nanoseconds. Anywhere in `src/`, `DAY_NS` set or
+    deleted as an attribute, given as a keyword, or written in a string other than as an entry
+    of `__all__` is a finding. A name or a divisor computed at run time, and a true division
+    truncated other than by a direct `int` call, are caught in review."""
     path = source_root / Path(*DAY_DIVISION_MODULE.split(".")).with_suffix(".py")
     tree = _parse(path)
     operator_names = {
@@ -836,6 +895,55 @@ def day_division_findings(source_root: Path) -> list[str]:
             findings.append(
                 f"{DAY_DIVISION_MODULE}:{node.lineno}: divides in another form"
             )
+    for node in ast.walk(tree):
+        where = f"{DAY_DIVISION_MODULE}:{getattr(node, 'lineno', 0)}"
+        word = (
+            node.id
+            if isinstance(node, ast.Name)
+            else node.attr
+            if isinstance(node, ast.Attribute)
+            else ""
+        )
+        if word in DAY_DYNAMIC or (
+            word.startswith("__")
+            and word.endswith("__")
+            and not (isinstance(node, ast.Attribute) and word in DAY_DUNDER_ATTRIBUTES)
+        ):
+            findings.append(f"{where}: reaches a name at run time ({word})")
+        elif isinstance(node, ast.AugAssign | ast.BinOp) and isinstance(
+            node.op, ast.RShift | ast.LShift
+        ):
+            findings.append(f"{where}: shifts")
+        elif (
+            isinstance(node, ast.Call)
+            and _called_name(node) == "int"
+            and any(
+                isinstance(given, ast.BinOp) and isinstance(given.op, ast.Div)
+                for given in node.args
+            )
+        ):
+            findings.append(f"{where}: truncates a true division")
+        elif isinstance(node, ast.ImportFrom) and any(
+            alias.name == "*" for alias in node.names
+        ):
+            findings.append(f"{where}: imports every name of a module")
+    for path in _python_files(source_root):
+        other = _parse(path)
+        parents = _parents(other)
+        for node in ast.walk(other):
+            where = f"{path.relative_to(source_root)}:{getattr(node, 'lineno', 0)}"
+            if (
+                isinstance(node, ast.Attribute)
+                and node.attr == DAY_DIVISOR
+                and isinstance(node.ctx, ast.Del | ast.Store)
+            ) or (isinstance(node, ast.keyword) and node.arg == DAY_DIVISOR):
+                findings.append(f"{where}: binds {DAY_DIVISOR} on another object")
+            elif (
+                isinstance(node, ast.Constant)
+                and node.value == DAY_DIVISOR
+                and not _in_all(node, parents)
+            ):
+                findings.append(f"{where}: names {DAY_DIVISOR} in a string")
     definition = [
         statement.target
         for statement in tree.body
@@ -960,8 +1068,9 @@ def _imported_modules(
     and `from .. import contracts` import `atp.contracts`). So is an attribute path on a name
     bound to the root (`import atp` or `import atp.numeric`, then `atp.contracts.Outcome`; the
     root's own dunders, such as `atp.__path__`, are not modules), and a module named by a
-    constant in `importlib.import_module` or `__import__`. A module named only at run time (a
-    computed or relative name given to `import_module`) is caught in review.
+    constant given to `importlib.import_module`, `__import__`, or `pkgutil.resolve_name`, first
+    or as its `name` keyword. A module named only at run time (a computed or relative name given
+    to one of them) is caught in review.
     """
     parents = _parents(tree)
     import_functions = _import_functions(tree)
@@ -1005,14 +1114,10 @@ def _imported_modules(
                 path.append(parent.attr)
                 child = parent
             yield ".".join(path), ()
-        elif (
-            isinstance(node, ast.Call)
-            and _called_name(node) in import_functions
-            and node.args
-            and isinstance(node.args[0], ast.Constant)
-            and isinstance(node.args[0].value, str)
-        ):
-            yield node.args[0].value, ()
+        elif isinstance(node, ast.Call) and _called_name(node) in import_functions:
+            named = _named_module(node)
+            if named is not None:
+                yield named, ()
 
 
 def import_cycles(allowed: dict[str, frozenset[str]]) -> list[str]:
@@ -1035,8 +1140,10 @@ def import_cycles(allowed: dict[str, frozenset[str]]) -> list[str]:
 
 
 def driver_findings(source_root: Path) -> list[str]:
-    """Imports of a database driver outside the packages `DRIVER_OWNERS` gives it, in any form
-    an import takes, `importlib` included."""
+    """Imports of a database driver or store outside the packages `DRIVER_OWNERS` gives it, in
+    each form `_imported_modules` reads: an import statement, a name bound to the root package,
+    and a module named by a constant given to an import function; a module named only at run
+    time is caught in review."""
     findings: list[str] = []
     for path in _python_files(source_root / "atp"):
         module = _module_of(path, source_root)
@@ -1576,6 +1683,17 @@ def test_the_database_drivers_are_imported_only_where_storage_is() -> None:
         ("storage", "import duckdb\n"),
         ("exchange", "import importlib\nimportlib.import_module('duckdb')\n"),
         ("health", "import psycopg_binary\n"),
+        ("quant", "import importlib\nimportlib.import_module(name='duckdb')\n"),
+        ("quant", "__import__(name='psycopg')\n"),
+        ("quant", "import pkgutil\npkgutil.resolve_name('duckdb')\n"),
+        ("quant", "from pkgutil import resolve_name as find\nfind('duckdb:connect')\n"),
+        ("quant", "import sqlite3\n"),
+        ("health", "from psycopg_pool import ConnectionPool\n"),
+        ("exchange", "import shelve\n"),
+        ("config", "import dbm.gnu\n"),
+        ("storage", "import asyncpg\n"),
+        ("marketdata", "import psycopg2\n"),
+        ("exchange", "from sqlalchemy import create_engine\n"),
     ],
 )
 def test_the_driver_scanner_finds_planted_samples(
@@ -2105,6 +2223,23 @@ def test_the_archive_divides_times_only_by_the_length_of_a_day() -> None:
         "from os import sep as DAY_NS\n",
         "def DAY_NS() -> None:\n    pass\n",
         "try:\n    pass\nexcept ValueError as DAY_NS:\n    pass\n",
+        "match {}:\n    case {**DAY_NS}:\n        pass\n",
+        "def f[DAY_NS]() -> None:\n    pass\n",
+        "def f[**DAY_NS]() -> None:\n    pass\n",
+        "def f[*DAY_NS]() -> None:\n    pass\n",
+        'globals()["DAY_NS"] = 7\n',
+        "g = globals\n",
+        "f = setattr\n",
+        "f = delattr\n",
+        'import sys\nsetattr(sys.modules[__name__], "DAY_NS", 7)\n',
+        "import builtins\nf = builtins.exec\n",
+        "import sys\nm = sys.modules[__spec__.name]\n",
+        "m = __name__\n",
+        "d = ValueError.__dict__\n",
+        "from atp.marketdata._contracts import *  # noqa: F403\n",
+        "x = 7 >> 1\n",
+        "x = 7\nx <<= 1\n",
+        "x = int(7 / 2)\n",
     ],
 )
 def test_the_day_division_scanner_finds_planted_samples(
@@ -2113,6 +2248,39 @@ def test_the_day_division_scanner_finds_planted_samples(
     path = copy_of_source / Path(*DAY_DIVISION_MODULE.split(".")).with_suffix(".py")
     path.write_text(path.read_text(encoding="utf-8") + planted, encoding="utf-8")
     assert day_division_findings(copy_of_source)
+
+
+@pytest.mark.parametrize(
+    "planted",
+    [
+        "from atp.marketdata import _archive\n_archive.DAY_NS = 7\n",
+        "from atp.marketdata import _archive\ndel _archive.DAY_NS\n",
+        'from atp.marketdata import _archive\nsetattr(_archive, "DAY_NS", 7)\n',
+        'from atp.marketdata import _archive\n_archive.__dict__["DAY_NS"] = 7\n',
+        "from atp.marketdata import _archive\nvars(_archive).update(DAY_NS=7)\n",
+        'NAME = "DAY" "_NS"\n',
+        '__all__ = list("DAY_NS")\n',
+    ],
+)
+def test_the_day_division_scanner_finds_a_binding_from_another_module(
+    copy_of_source: Path, planted: str
+) -> None:
+    (copy_of_source / "atp" / "quant" / "planted.py").write_text(
+        planted, encoding="utf-8"
+    )
+    assert day_division_findings(copy_of_source)
+
+
+def test_the_day_division_scanner_allows_a_day_s_length_in_all(
+    copy_of_source: Path,
+) -> None:
+    exported = copy_of_source / "atp" / "marketdata" / "__init__.py"
+    assert '    "DAY_NS",\n' in exported.read_text(encoding="utf-8")
+    assert day_division_findings(copy_of_source) == []
+    (copy_of_source / "atp" / "quant" / "planted.py").write_text(
+        '__all__ = ["DAY_NS"]\n__all__ += ("DAY_NS",)\n', encoding="utf-8"
+    )
+    assert day_division_findings(copy_of_source) == []
 
 
 def test_the_day_division_scanner_allows_division_by_a_day(
@@ -2178,6 +2346,15 @@ def test_a_float_conversion_is_found_inside_atp_numeric_too(
         (
             "numeric",
             "from importlib import import_module as load\nm = load('atp.contracts')\n",
+        ),
+        (
+            "numeric",
+            "import importlib\nm = importlib.import_module(name='atp.contracts')\n",
+        ),
+        ("config", "m = __import__(name='atp.marketdata')\n"),
+        (
+            "config",
+            "import pkgutil\nm = pkgutil.resolve_name('atp.marketdata:Trade')\n",
         ),
     ],
 )

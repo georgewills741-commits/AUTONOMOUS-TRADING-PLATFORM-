@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import datetime
 import json
+import os
 import socket
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -414,9 +415,130 @@ def test_an_archive_that_cannot_be_written_keeps_the_day_s_rows(
     for table in ARCHIVED:
         assert not by_table[table].dropped
         assert by_table[table].archived_to is None
-        assert (by_table[table].kept_because or "").startswith("the archive failed: ")
+        assert by_table[table].kept_because == (
+            f"the archive failed: {table}: the archive directory does not exist, or is not"
+            " a directory"
+        )
     assert (trades, bars) == (2, 2)
     assert not_a_directory.read_text(encoding="utf-8") == "not a directory"
+
+
+@pytest.mark.req("MKD-007", "TEC-012")
+def test_a_missing_archive_directory_is_not_created_and_the_rows_are_kept(
+    configuration: Configuration, tmp_path: Path
+) -> None:
+    old, _recent = _old_and_recent()
+    missing = tmp_path / "unmounted" / "archive"
+
+    async def run(database: Database) -> tuple[tuple[RetentionResult, ...], int]:
+        await _write(database, old)
+        return await _retain(database, missing), await _count(
+            database, "marketdata_trade"
+        )
+
+    results, trades = _session(configuration, run)
+    by_table = {result.table: result for result in results}
+    for table in ARCHIVED:
+        assert not by_table[table].dropped
+        assert by_table[table].kept_because == (
+            f"the archive failed: {table}: the archive directory does not exist, or is not"
+            " a directory"
+        )
+    assert trades == 2
+    assert not (tmp_path / "unmounted").exists()
+
+
+@pytest.mark.req("MKD-007", "TEC-012")
+def test_a_table_directory_that_cannot_be_made_keeps_the_day_s_rows(
+    configuration: Configuration, tmp_path: Path
+) -> None:
+    old, _recent = _old_and_recent()
+    (tmp_path / "marketdata_trade").write_text("not a directory", encoding="utf-8")
+
+    async def run(database: Database) -> tuple[tuple[RetentionResult, ...], int]:
+        await _write(database, old)
+        return await _retain(database, tmp_path), await _count(
+            database, "marketdata_trade"
+        )
+
+    results, trades = _session(configuration, run)
+    by_table = {result.table: result for result in results}
+    assert by_table["marketdata_trade"].kept_because == (
+        "the archive failed: FileExistsError"
+    )
+    assert by_table["marketdata_ohlcv_bar"].dropped
+    assert trades == 2
+
+
+def _observe_syncs(
+    database_server: DatabaseServer,
+    configuration: Configuration,
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[tuple[str, int]]:
+    """Each path the archive makes durable, with how many chunks were held exclusively at that
+    moment, as a chunk's drop holds it until its transaction ends (Linux's /proc names an open
+    file's path)."""
+    database = configuration.environment.database
+    assert database is not None
+    synced: list[tuple[str, int]] = []
+    fsync = os.fsync
+
+    def observing(descriptor: int) -> None:
+        path = os.readlink(f"/proc/self/fd/{descriptor}")
+        with database_server.connect(database.name) as other:
+            row = other.execute(
+                "SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid = l.relation"
+                " WHERE l.mode = 'AccessExclusiveLock' AND l.granted"
+                " AND c.relname LIKE '\\_hyper\\_%'"
+            ).fetchone()
+        assert row is not None
+        held = row[0]
+        assert isinstance(held, int)
+        synced.append((path, held))
+        fsync(descriptor)
+
+    monkeypatch.setattr(os, "fsync", observing)
+    return synced
+
+
+@pytest.mark.req("MKD-007", "TEC-012")
+def test_an_archive_is_made_durable_before_its_day_is_dropped(
+    database_server: DatabaseServer,
+    configuration: Configuration,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    old, _recent = _old_and_recent()
+    day = _day(OLD).isoformat()
+    archive = tmp_path.resolve()
+    synced = _observe_syncs(database_server, configuration, monkeypatch)
+
+    async def run(database: Database) -> tuple[list[tuple[str, int]], int]:
+        await _write(database, old)
+        first = await _retain(database, tmp_path)
+        assert all(r.dropped for r in first if r.table in ARCHIVED)
+        written = list(synced)
+        synced.clear()
+        # The same rows again: the archive already written is kept, and made durable again
+        # before the day is dropped.
+        await _write(database, old)
+        second = await _retain(database, tmp_path)
+        assert all(r.dropped for r in second if r.table in ARCHIVED)
+        return written, await _count(database, "marketdata_trade")
+
+    written, trades = _session(configuration, run)
+    kept = list(synced)
+    assert trades == 0
+    for table in ARCHIVED:
+        directory = archive / table
+        final = str(directory / f"{day}.parquet")
+        partial = str(directory / f".{day}.parquet.partial")
+        for path in (partial, final, str(directory), str(archive)):
+            assert (path, 0) in written, path
+        for path in (final, str(directory), str(archive)):
+            assert (path, 0) in kept, path
+    # No path is made durable while a day's drop holds its chunk.
+    assert all(held == 0 for _path, held in [*written, *kept])
 
 
 @pytest.mark.req("MKD-004", "MKD-007")
@@ -567,7 +689,45 @@ def test_an_archive_file_is_read_only_in_its_own_form(
             metadata["atp_rows"],
         ],
     )
+    for name, value in {
+        "superscript.parquet": "\u00b2",
+        "long.parquet": "1" * 30,
+        "signed.parquet": "+2",
+    }.items():
+        miscounted = tmp_path / name
+        connection.execute(
+            "COPY (SELECT * FROM read_parquet(?)) TO ? (FORMAT parquet, KV_METADATA"
+            " {atp_form: ?, atp_table: ?, atp_contracts: ?, atp_day: ?, atp_rows: ?})",
+            [
+                str(trades),
+                str(miscounted),
+                metadata["atp_form"],
+                metadata["atp_table"],
+                metadata["atp_contracts"],
+                metadata["atp_day"],
+                value,
+            ],
+        )
+        with pytest.raises(ArchiveRefused, match="does not give its row count"):
+            read_archive(miscounted, Trade)
+    undecodable = tmp_path / "undecodable.parquet"
+    connection.execute(
+        "COPY (SELECT * FROM read_parquet(?)) TO ? (FORMAT parquet, KV_METADATA"
+        " {atp_form: ?, atp_table: ?, atp_contracts: ?, atp_day: ?, atp_rows: ?,"
+        " atp_note: '\\xFF'::BLOB})",
+        [
+            str(trades),
+            str(undecodable),
+            metadata["atp_form"],
+            metadata["atp_table"],
+            metadata["atp_contracts"],
+            metadata["atp_day"],
+            metadata["atp_rows"],
+        ],
+    )
     connection.close()
+    with pytest.raises(ArchiveRefused, match="not UTF-8 text"):
+        read_archive(undecodable, Trade)
     with pytest.raises(StoredRowRefused, match="marketdata_trade"):
         read_archive(nan, Trade)
 

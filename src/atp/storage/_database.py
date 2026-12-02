@@ -4,11 +4,14 @@
 The connection is made from the environment's `database` settings and the password of its
 declared server secret, read through `atp.config` from the process environment, never from a
 file or another variable. The parameters that decide where the connection goes, as whom, and
-how (host, port, database, user, password, timeout, TLS and GSS encryption, options, encoding,
-and application name) are given explicitly, so libpq's environment variables for them
-(`PGHOST`, `PGSSLMODE`, `PGOPTIONS`, and the like) do not apply, and the configuration stays
-their one source (GOV-014). A libpq service file or client certificate named in the process
-environment (`PGSERVICE`, `PGSSLCERT`) is still read by libpq: an environment leaves them unset.
+how (host, port, database, user, password, timeout, TLS and GSS encryption, client
+certificate, options, encoding, and application name) are given explicitly, and the database
+refuses to connect (`StorageNotConfigured`) while any environment variable libpq reads is set:
+those of its connection options, which libpq itself lists (`libpq_environment_variables`), and
+the session settings and files it also reads. So no variable of the process environment
+changes the connection, and the configuration stays its one source (GOV-014). No password file
+or service file is read, since the password is given and no service is named, and no client
+certificate is sent.
 
 `Database.transaction` runs the caller's work in one transaction and gives its outcome:
 
@@ -23,18 +26,21 @@ environment (`PGSERVICE`, `PGSSLCERT`) is still read by libpq: an environment le
 
 After any result but SUCCESS the connection is closed, and the next transaction opens another.
 An exception the work raises that is not the database's (a refusal of what it read, say) rolls
-the transaction back, closes the connection, and reaches the caller unchanged.
+the transaction back, closes the connection, and reaches the caller unchanged, as does a
+refusal to connect while libpq's environment variables are set.
 """
 
 from __future__ import annotations
 
 import asyncio
 import enum
+import os
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Final, final
 
 import psycopg
+from psycopg import pq
 from psycopg.rows import TupleRow
 
 from atp.config import Configuration, DatabaseSettings, Secret, SecretKind
@@ -49,9 +55,17 @@ APPLICATION_NAME: Final = "atp"
 # libpq's own advice is a connection timeout of at least 2 seconds; a day is far beyond any use.
 _SHORTEST_CONNECT_TIMEOUT: Final = 2
 _LONGEST_TIMEOUT: Final = 86_400
-# A server error whose class says the connection itself failed (08) or an operator stopped the
-# server (57): received during a commit, it leaves the commit's result unknown.
+# A server error whose class says the connection itself failed (08), or that an operator or the
+# server stopped the session or its statement (57: a shutdown, a terminated session, a cancelled
+# statement): received during a commit, it leaves the commit's result unknown, and before the
+# commit it is read as a broken connection, which a writer may try again.
 _CONNECTION_CLASSES: Final = frozenset({"08", "57"})
+# The environment variables libpq reads besides its connection options' (each option's `envvar`,
+# which libpq itself lists): the session settings it sends (date style, time zone, the genetic
+# query optimizer) and the directories and service file it reads.
+_LIBPQ_OTHER_VARIABLES: Final = frozenset(
+    {"PGDATESTYLE", "PGTZ", "PGGEQO", "PGSYSCONFDIR", "PGSERVICEFILE", "PGLOCALEDIR"}
+)
 
 
 class _Phase(enum.Enum):
@@ -61,7 +75,8 @@ class _Phase(enum.Enum):
 
 
 class StorageNotConfigured(ValueError):
-    """The configuration gives no database, or not its password."""
+    """The configuration gives no database, or not its password, or the process environment
+    sets a variable libpq would read."""
 
 
 class FailureCause(enum.Enum):
@@ -82,6 +97,29 @@ class StorageFailure:
 
     cause: FailureCause
     sqlstate: str | None = None
+
+
+def libpq_environment_variables() -> frozenset[str]:
+    """Every environment variable the linked libpq reads: those of its connection options, as
+    libpq lists them, and the session settings and files it also reads."""
+    options = frozenset(
+        option.envvar.decode("ascii")
+        for option in pq.Conninfo.get_defaults()
+        if option.envvar
+    )
+    return options | _LIBPQ_OTHER_VARIABLES
+
+
+def _refuse_libpq_environment() -> None:
+    present = sorted(
+        name for name in libpq_environment_variables() if name in os.environ
+    )
+    if present:
+        msg = (
+            f"libpq's environment variables are set ({', '.join(present)}): the "
+            "configuration is the one source of the database's settings"
+        )
+        raise StorageNotConfigured(msg)
 
 
 def _password(configuration: Configuration, database: DatabaseSettings) -> Secret:
@@ -114,6 +152,7 @@ class Database:
         if database is None:
             msg = "the environment's configuration gives no database"
             raise StorageNotConfigured(msg)
+        _refuse_libpq_environment()
         self._settings = database
         self._password = _password(configuration, database)
         self._connect_timeout = _seconds(
@@ -125,6 +164,7 @@ class Database:
         self._lock = asyncio.Lock()
 
     async def _connect(self) -> Connection:
+        _refuse_libpq_environment()
         settings = self._settings
         return await psycopg.AsyncConnection.connect(
             host=settings.host,
@@ -133,10 +173,12 @@ class Database:
             user=settings.user,
             password=self._password.reveal(),
             connect_timeout=self._connect_timeout,
-            # TLS when the server offers it, libpq's own default, given here so that no
-            # variable of the process environment changes it; requiring TLS, with the server's
-            # certificate verified, is production hardening (SEC-009), with its own setting.
+            # TLS when the server offers it, libpq's own default, given so that it is the
+            # code's; requiring TLS, with the server's certificate verified, is production
+            # hardening (SEC-009), with its own setting.
             sslmode="prefer",
+            # No client certificate is sent, from the home directory or elsewhere.
+            sslcertmode="disable",
             # Kerberos is not used: no GSS encryption is tried.
             gssencmode="disable",
             application_name=APPLICATION_NAME,

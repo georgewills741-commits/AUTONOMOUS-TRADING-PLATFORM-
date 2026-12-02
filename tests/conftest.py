@@ -6,7 +6,9 @@ per test session by testcontainers with `timescaledb.license=apache`, and only w
 for it; each such test gets a database of its own, dropped after it. The Docker daemon must be
 running, and the image is pulled if it is not present (docs/development.md, "Checks"). Ryuk,
 testcontainers' helper that removes containers left by a crashed session, is not used, so no
-other image is pulled; the session stops its container itself.
+other image is pulled; the session stops its container itself. libpq's environment variables
+are removed for the session, since the platform refuses to connect while one is set; a test
+that needs one sets it itself.
 """
 
 from __future__ import annotations
@@ -30,8 +32,18 @@ from atp.config import (
     SecretKind,
 )
 from atp.numeric import configure_decimal_context
+from atp.storage import libpq_environment_variables
 
 configure_decimal_context()
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _without_libpq_environment() -> Iterator[None]:
+    with pytest.MonkeyPatch.context() as patch:
+        for name in libpq_environment_variables():
+            patch.delenv(name, raising=False)
+        yield
+
 
 TIMESCALEDB_IMAGE = (
     "timescale/timescaledb"

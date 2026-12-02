@@ -20,6 +20,7 @@ from atp.storage._database import (
     FailureCause,
     StorageFailure,
     StorageNotConfigured,
+    libpq_environment_variables,
 )
 from atp.storage._migrations import (
     POSTGRESQL_MAJOR_VERSION,
@@ -54,6 +55,7 @@ __all__ = [
     "StorageNotConfigured",
     "TableContractMismatch",
     "contract_key",
+    "libpq_environment_variables",
     "load_migrations",
     "migrate",
     "numeric_holds",

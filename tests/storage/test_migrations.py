@@ -162,6 +162,47 @@ def test_a_component_s_migrations_are_numbered_from_one_and_declared(
         load_migrations("sample", package)
 
 
+@pytest.mark.req("MIG-012")
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "UPDATE sample SET n = 0;",
+        "delete from sample;",
+        "MERGE INTO sample USING sample_two ON true WHEN MATCHED THEN DELETE;",
+        "TRUNCATE sample;",
+        "DROP TABLE sample;",
+        "ALTER TABLE sample DROP COLUMN n;",
+        "ALTER TABLE sample ALTER COLUMN n TYPE bigint;",
+        "ALTER TABLE sample ALTER COLUMN n SET DATA TYPE bigint;",
+        "INSERT INTO sample VALUES (1) ON CONFLICT DO UPDATE SET n = 2;",
+    ],
+)
+def test_a_migration_that_keeps_rows_holds_no_statement_that_rewrites_them(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, statement: str
+) -> None:
+    files = {"0001_change.sql": _KEEPS + statement + "\n"}
+    with pytest.raises(MigrationRefused, match="declares that it keeps stored rows"):
+        load_migrations("sample", _package(tmp_path, monkeypatch, files))
+    # Declared as rewriting stored rows, the same file loads.
+    files = {"0001_change.sql": _REWRITES + statement + "\n"}
+    (migration,) = load_migrations("sample", _package(tmp_path, monkeypatch, files))
+    assert migration.rewrites_rows
+
+
+@pytest.mark.req("MIG-012")
+def test_words_in_a_migration_s_comments_and_strings_are_not_statements(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    files = {
+        "0001_create.sql": _KEEPS
+        + "-- no UPDATE or DROP here\n/* nor DELETE,\n TRUNCATE */\n"
+        + "CREATE TABLE sample (n integer, updated_at bigint, drops integer);\n"
+        + "COMMENT ON TABLE sample IS 'a book-update, a DROP, and it''s DELETE';\n"
+    }
+    (migration,) = load_migrations("sample", _package(tmp_path, monkeypatch, files))
+    assert not migration.rewrites_rows
+
+
 @pytest.mark.parametrize("component", ["", "Sample", "1sample", "sam-ple", None])
 def test_a_component_s_name_is_lowercase(component: object) -> None:
     with pytest.raises(MigrationRefused):

@@ -7,7 +7,9 @@ time. A day of the OHLCV, trade, or order-book snapshot tables is first archived
 compressed Parquet file through DuckDB, amounts as their text, as N6 has them in JSON, with the
 file naming its table, its contracts and their versions, its day, and its row count; read back
 and compared, row by row, with the database's rows, each of which its contracts check again;
-made durable; and only then is the day dropped from the database. The comparison is of the
+made durable (the file, its name in the table's directory, and that directory's name in the
+archive directory, which must exist: it is never created); and only then is the day dropped
+from the database. The comparison is of the
 SHA-256 of each side's rows in order, read in batches, so a day of any size is verified in
 bounded memory. A day of any other table but the gaps', which are kept, is dropped. A day whose
 archive fails in any step keeps its rows, and its result says why; it is tried again at the
@@ -25,6 +27,7 @@ import functools
 import hashlib
 import json
 import os
+import re
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -57,6 +60,8 @@ DAY_NS: Final = 86_400_000_000_000
 
 # Rows compared at a time when an archive is verified.
 _BATCH: Final = 10_000
+# A row count in an archive's metadata: ASCII digits, no more than a count of rows can need.
+_ROW_COUNT: Final = r"[0-9]{1,19}"
 
 _PARQUET_TYPES: Final = {
     ColumnKind.TEXT: "VARCHAR",
@@ -174,7 +179,11 @@ def _read_metadata(connection: duckdb.DuckDBPyConnection, path: Path) -> dict[st
     rows = connection.execute(
         "SELECT key, value FROM parquet_kv_metadata(?)", [str(path)]
     ).fetchall()
-    return {bytes(key).decode(): bytes(value).decode() for key, value in rows}
+    try:
+        return {bytes(key).decode(): bytes(value).decode() for key, value in rows}
+    except UnicodeDecodeError:
+        msg = "an archive file's metadata is not UTF-8 text"
+        raise ArchiveRefused(msg) from None
 
 
 def _parquet_rows(
@@ -205,7 +214,7 @@ def _check_metadata(
         msg = f"{table.name}: an archive file is not this table's, in this code's form"
         raise ArchiveRefused(msg)
     rows = metadata.get("atp_rows", "")
-    if not rows.isdigit():
+    if re.fullmatch(_ROW_COUNT, rows) is None:
         msg = f"{table.name}: an archive file does not give its row count"
         raise ArchiveRefused(msg)
     return int(rows)
@@ -352,8 +361,14 @@ async def _archive_day(
     )
     counted = await cursor.fetchone()
     count = 0 if counted is None else int(counted[0])
+    if not await asyncio.to_thread(directory.is_dir):
+        # Never created here: an archive directory that is missing may be a disk not mounted.
+        msg = (
+            f"{table.name}: the archive directory does not exist, or is not a directory"
+        )
+        raise ArchiveRefused(msg)
     table_directory = directory / table.name
-    await asyncio.to_thread(table_directory.mkdir, parents=True, exist_ok=True)
+    await asyncio.to_thread(table_directory.mkdir, exist_ok=True)
     final = table_directory / f"{day.isoformat()}.parquet"
     if await asyncio.to_thread(final.exists):
         # A file written before its day was dropped: kept if it is exactly the day's rows.
@@ -391,10 +406,14 @@ async def _archive_day(
             await _verify(connection, table, partial, range_start_ns, count)
             await asyncio.to_thread(_fsync, partial)
             await asyncio.to_thread(os.replace, partial, final)
-            await asyncio.to_thread(_fsync, table_directory)
         finally:
             for leftover in (csv_path, partial):
                 await asyncio.to_thread(leftover.unlink, missing_ok=True)
+    # Made durable before the day is dropped, whether written now or by an earlier run: the
+    # file, its name in the table's directory, and that directory's name in the archive's.
+    await asyncio.to_thread(_fsync, final)
+    await asyncio.to_thread(_fsync, table_directory)
+    await asyncio.to_thread(_fsync, directory)
     await _drop_day(connection, table, range_start_ns)
     return final
 

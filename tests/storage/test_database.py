@@ -29,6 +29,7 @@ from atp.storage import (
     FailureCause,
     StorageFailure,
     StorageNotConfigured,
+    libpq_environment_variables,
 )
 from tests.conftest import DatabaseServer
 
@@ -167,25 +168,8 @@ def test_a_transaction_commits_and_gives_its_value(
 
 @pytest.mark.req("GOV-014")
 def test_the_connection_takes_its_settings_from_the_configuration_alone(
-    configuration: Configuration, monkeypatch: pytest.MonkeyPatch
+    configuration: Configuration,
 ) -> None:
-    # libpq would take each of these from the process environment where a connection does not
-    # give it: none reaches the connection.
-    for variable, value in {
-        "PGHOST": "nowhere.invalid",
-        "PGPORT": "1",
-        "PGDATABASE": "postgres",
-        "PGUSER": "nobody",
-        "PGPASSWORD": "wrong",
-        "PGOPTIONS": "-c search_path=elsewhere",
-        "PGSSLMODE": "require",
-        "PGAPPNAME": "another",
-        "PGCLIENTENCODING": "LATIN1",
-        "PGGSSENCMODE": "require",
-        "PGCONNECT_TIMEOUT": "1",
-    }.items():
-        monkeypatch.setenv(variable, value)
-
     async def settings(connection: Connection) -> tuple[object, ...]:
         cursor = await connection.execute(
             "SELECT current_database(), current_user, current_setting('search_path'),"
@@ -193,14 +177,106 @@ def test_the_connection_takes_its_settings_from_the_configuration_alone(
         )
         row = await cursor.fetchone()
         assert row is not None
-        return tuple(row)
+        given = {
+            option.keyword.decode(): option.val
+            for option in connection.pgconn.info
+            if option.keyword.decode() in _GIVEN
+        }
+        return (*row, given)
 
     database = configuration.environment.database
     assert isinstance(database, DatabaseSettings)
     assert _run(configuration, settings) == (
         "SUCCESS",
-        (database.name, database.user, "public", APPLICATION_NAME, "UTF8"),
+        (
+            database.name,
+            database.user,
+            "public",
+            APPLICATION_NAME,
+            "UTF8",
+            {
+                "sslmode": b"prefer",
+                "sslcertmode": b"disable",
+                "gssencmode": b"disable",
+                "client_encoding": b"UTF8",
+                "options": b"-c search_path=public",
+                "application_name": APPLICATION_NAME.encode(),
+                "connect_timeout": b"5",
+            },
+        ),
     )
+
+
+_GIVEN = frozenset(
+    {
+        "sslmode",
+        "sslcertmode",
+        "gssencmode",
+        "client_encoding",
+        "options",
+        "application_name",
+        "connect_timeout",
+    }
+)
+
+
+def test_libpq_s_environment_variables_include_those_that_steer_a_connection() -> None:
+    assert {
+        "PGHOST",
+        "PGHOSTADDR",
+        "PGPORT",
+        "PGDATABASE",
+        "PGUSER",
+        "PGPASSWORD",
+        "PGPASSFILE",
+        "PGSERVICE",
+        "PGSERVICEFILE",
+        "PGSSLMODE",
+        "PGSSLCERT",
+        "PGSSLKEY",
+        "PGSSLROOTCERT",
+        "PGSSLCERTMODE",
+        "PGCHANNELBINDING",
+        "PGREQUIREAUTH",
+        "PGGSSENCMODE",
+        "PGOPTIONS",
+        "PGAPPNAME",
+        "PGCLIENTENCODING",
+        "PGCONNECT_TIMEOUT",
+        "PGTARGETSESSIONATTRS",
+        "PGLOADBALANCEHOSTS",
+        "PGDATESTYLE",
+        "PGTZ",
+        "PGGEQO",
+        "PGSYSCONFDIR",
+        "PGLOCALEDIR",
+    } <= libpq_environment_variables()
+
+
+@pytest.mark.req("GOV-014")
+@pytest.mark.parametrize("variable", sorted(libpq_environment_variables()))
+def test_a_libpq_environment_variable_refuses_the_database(
+    configuration: Configuration, monkeypatch: pytest.MonkeyPatch, variable: str
+) -> None:
+    monkeypatch.setenv(variable, "1")
+    with pytest.raises(StorageNotConfigured, match=variable):
+        Database(configuration, connect_timeout_seconds=5)
+
+
+@pytest.mark.req("GOV-014")
+def test_a_libpq_environment_variable_set_later_refuses_the_connection(
+    configuration: Configuration, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def run() -> None:
+        database = Database(configuration, connect_timeout_seconds=5)
+        monkeypatch.setenv("PGAPPNAME", "another")
+        try:
+            with pytest.raises(StorageNotConfigured, match="PGAPPNAME"):
+                await database.transaction(_noop, timeout_seconds=10)
+        finally:
+            await database.close()
+
+    asyncio.run(run())
 
 
 @pytest.mark.req("ARCH-042")

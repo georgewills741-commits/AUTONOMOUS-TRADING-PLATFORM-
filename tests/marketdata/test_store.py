@@ -942,6 +942,80 @@ def test_a_write_cancelled_in_its_transaction_counts_its_records_as_unknown(
     assert (gap.cause, gap.records) == (GapCause.WRITE_UNKNOWN, 3)
 
 
+def _causes(gaps: tuple[DataGap, ...]) -> set[tuple[GapCause, int]]:
+    return {(gap.cause, gap.records) for gap in gaps}
+
+
+@pytest.mark.req("ARCH-042", "MKD-004")
+def test_a_cancelled_write_keeps_the_gaps_it_carried(
+    database_server: DatabaseServer, configuration: Configuration
+) -> None:
+    async def run(database: Database) -> tuple[DataGap, ...]:
+        writer = _writer(database, capacity=2, batch_size=2)
+        for n in range(3):
+            writer.submit_validated(validated(trade(receive=NOW - n)))
+        database_name = configuration.environment.database
+        assert database_name is not None
+        blocker = await asyncio.to_thread(database_server.connect, database_name.name)
+        await asyncio.to_thread(
+            blocker.execute, "LOCK TABLE marketdata_trade IN ACCESS EXCLUSIVE MODE"
+        )
+        task = asyncio.create_task(writer.write_batch())
+        await asyncio.sleep(0.5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await asyncio.to_thread(blocker.rollback)
+        await asyncio.to_thread(blocker.close)
+        return writer.unwritten_gaps()
+
+    gaps = _session(configuration, run)
+    assert _causes(gaps) == {(GapCause.SHED, 1), (GapCause.WRITE_UNKNOWN, 2)}
+
+
+@pytest.mark.req("MKD-004", "MKD-007")
+def test_a_write_the_tables_check_refuses_keeps_the_gaps_it_carried(
+    configuration: Configuration,
+) -> None:
+    async def run(database: Database) -> tuple[DataGap, ...]:
+        await _sql(
+            database,
+            "UPDATE atp_table_contract SET contract_version = '2.0'"
+            " WHERE table_name = 'marketdata_ticker' AND contract_id = 'atp.marketdata.ticker'",
+        )
+        writer = _writer(database, capacity=2, batch_size=2)
+        for n in range(3):
+            writer.submit_validated(validated(trade(receive=NOW - n)))
+        with pytest.raises(TableContractMismatch):
+            await writer.write_batch()
+        return writer.unwritten_gaps()
+
+    gaps = _session(configuration, run)
+    assert _causes(gaps) == {(GapCause.SHED, 1), (GapCause.WRITE_FAILED, 2)}
+
+
+@pytest.mark.req("ARCH-042", "MKD-004")
+def test_gaps_written_in_a_transaction_whose_result_is_unknown_are_reported_at_stop(
+    configuration: Configuration, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def run(
+        database: Database,
+    ) -> tuple[str | None, tuple[DataGap, ...], tuple[DataGap, ...]]:
+        writer = _writer(database, capacity=2, batch_size=2)
+        for n in range(3):
+            writer.submit_validated(validated(trade(receive=NOW - n)))
+        _lose_the_commit_before_it_is_sent(monkeypatch)
+        outcome = _kind(await writer.write_batch())
+        writer.stop()
+        return outcome, writer.unwritten_gaps(), writer.unwritten_gaps()
+
+    outcome, gaps, again = _session(configuration, run)
+    assert outcome == "UNKNOWN"
+    assert _causes(gaps) == {(GapCause.SHED, 1), (GapCause.WRITE_UNKNOWN, 2)}
+    # Asked again, the writer gives the same gaps: none is lost by being reported.
+    assert again == gaps
+
+
 @pytest.mark.req("MKD-007")
 def test_a_table_whose_contracts_are_not_the_code_s_is_not_read(
     configuration: Configuration,

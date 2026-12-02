@@ -5,8 +5,13 @@ A component's migrations are SQL files in its package's `migrations` directory, 
 `NNNN_name.sql` and numbered from 0001 without a gap. Each file's first line declares whether
 it keeps the rows already stored (`-- atp-migration: keeps-rows`) or rewrites them
 (`-- atp-migration: rewrites-rows`: it changes, moves, or deletes stored rows, or changes a
-column's type). Migrations only move forward: none is changed once applied, and none is undone;
-a correction is a new migration.
+column's type). A file that declares it keeps stored rows is refused if, outside its comments
+and its string constants, it holds `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE`, `DROP`, or
+`ALTER ... TYPE`. The check reads words and does not parse SQL: such a word in a function's
+dollar-quoted body is refused too, and a string with backslash escapes (`E'...'`) is read as a
+standard one, so a migration that needs either declares that it rewrites stored rows, as one
+that rewrites them must. Migrations only move forward: none is changed once applied, and none
+is undone; a correction is a new migration.
 
 `migrate` applies, in one transaction, every migration not yet applied: `atp.storage`'s own
 first, then each given component's, in order, recording each with its checksum; the versions
@@ -51,6 +56,15 @@ STORAGE_COMPONENT: Final = "storage"
 _COMPONENT: Final = re.compile(r"[a-z][a-z0-9_]*", flags=re.ASCII)
 _FILE: Final = re.compile(r"([0-9]{4})_([a-z0-9]+(?:_[a-z0-9]+)*)\.sql", flags=re.ASCII)
 _KEEPS_ROWS: Final = b"-- atp-migration: keeps-rows\n"
+# What a migration that keeps stored rows may not hold outside its comments and its standard
+# string constants: statements that change, move, or delete stored rows, or a column's type.
+_REWRITING: Final = re.compile(
+    rb"\b(?:UPDATE|DELETE|MERGE|TRUNCATE|DROP)\b|\bALTER\b[^;]*\bTYPE\b",
+    flags=re.ASCII | re.IGNORECASE,
+)
+_NOT_STATEMENTS: Final = re.compile(
+    rb"--[^\n]*|/\*.*?\*/|'(?:[^']|'')*'", flags=re.DOTALL
+)
 _REWRITES_ROWS: Final = b"-- atp-migration: rewrites-rows\n"
 # The key of the transaction-level advisory lock that runs one migration at a time.
 _LOCK_KEY: Final = 0x6174_706D_6967  # "atpmig"
@@ -86,7 +100,8 @@ rows, are applied; it returns only once the backup exists, and raises otherwise.
 def load_migrations(component: str, package: str) -> tuple[Migration, ...]:
     """The migrations of `component`, read from the `migrations` directory of `package`: every
     `.sql` file there, numbered from 0001 without a gap, each declaring on its first line
-    whether it keeps or rewrites stored rows. Anything else raises `MigrationRefused`."""
+    whether it keeps or rewrites stored rows, and one that keeps them holding no statement that
+    rewrites them. Anything else raises `MigrationRefused`."""
     if type(component) is not str or _COMPONENT.fullmatch(component) is None:
         msg = "a component's name is lowercase letters, digits, and underscores"
         raise MigrationRefused(msg)
@@ -103,6 +118,12 @@ def load_migrations(component: str, package: str) -> tuple[Migration, ...]:
         data = directory.joinpath(file_name).read_bytes()
         if data.startswith(_KEEPS_ROWS):
             rewrites_rows = False
+            if _REWRITING.search(_NOT_STATEMENTS.sub(b" ", data)) is not None:
+                msg = (
+                    f"{component}: migration {version} declares that it keeps stored rows, "
+                    "and holds a statement that rewrites them"
+                )
+                raise MigrationRefused(msg)
         elif data.startswith(_REWRITES_ROWS):
             rewrites_rows = True
         else:
