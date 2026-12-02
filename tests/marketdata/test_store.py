@@ -994,6 +994,58 @@ def test_a_write_the_tables_check_refuses_keeps_the_gaps_it_carried(
     assert _causes(gaps) == {(GapCause.SHED, 1), (GapCause.WRITE_FAILED, 2)}
 
 
+@pytest.mark.req("MKD-004", "MKD-007")
+def test_a_gap_opened_while_a_refused_write_waits_is_merged_with_the_gaps_it_carried(
+    database_server: DatabaseServer, configuration: Configuration
+) -> None:
+    recorded = iter(range(NOW + 1, NOW + 100))
+
+    async def run(database: Database) -> tuple[DataGap, ...]:
+        writer = MarketDataWriter(
+            database,
+            capacity=1,
+            batch_size=1,
+            write_timeout_seconds=10,
+            retry_delay_ns=1,
+            clock_ns=lambda: next(recorded),
+            sleep_ns=_never,
+        )
+        writer.submit_validated(validated(trade(receive=NOW - 10)))
+        writer.submit_validated(validated(trade(receive=NOW - 20)))  # shed, NOW + 1
+        database_name = configuration.environment.database
+        assert database_name is not None
+        blocker = await asyncio.to_thread(database_server.connect, database_name.name)
+        await asyncio.to_thread(
+            blocker.execute, "LOCK TABLE atp_table_contract IN ACCESS EXCLUSIVE MODE"
+        )
+        await asyncio.to_thread(
+            blocker.execute,
+            "UPDATE atp_table_contract SET contract_version = '2.0'"
+            " WHERE table_name = 'marketdata_ticker' AND contract_id = 'atp.marketdata.ticker'",
+        )
+        task = asyncio.create_task(writer.write_batch())
+        await asyncio.sleep(0.5)
+        # While the write waits for the tables' contracts: one record queued, one shed.
+        writer.submit_validated(validated(trade(receive=NOW - 5)))
+        writer.submit_validated(validated(trade(receive=NOW - 30)))  # shed, NOW + 2
+        await asyncio.to_thread(blocker.commit)
+        await asyncio.to_thread(blocker.close)
+        with pytest.raises(TableContractMismatch):
+            await task
+        return writer.unwritten_gaps()
+
+    gaps = {gap.cause: gap for gap in _session(configuration, run)}
+    assert set(gaps) == {GapCause.SHED, GapCause.WRITE_FAILED, GapCause.STOPPED}
+    shed = gaps[GapCause.SHED]
+    assert (shed.records, shed.first_receive_time_ns, shed.last_receive_time_ns) == (
+        2,
+        NOW - 30,
+        NOW - 20,
+    )
+    assert shed.recorded_time_ns == NOW + 1
+    assert gaps[GapCause.WRITE_FAILED].records == gaps[GapCause.STOPPED].records == 1
+
+
 @pytest.mark.req("ARCH-042", "MKD-004")
 def test_gaps_written_in_a_transaction_whose_result_is_unknown_are_reported_at_stop(
     configuration: Configuration, monkeypatch: pytest.MonkeyPatch

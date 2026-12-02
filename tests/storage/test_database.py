@@ -207,6 +207,36 @@ def test_the_connection_takes_its_settings_from_the_configuration_alone(
     )
 
 
+@pytest.mark.req("GOV-014")
+def test_the_connection_s_settings_are_given_explicitly(
+    configuration: Configuration, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # libpq's own default can equal a setting (the bundled libpq is built without GSSAPI, so
+    # its GSS mode is already `disable`): each setting is checked as given, too.
+    given: dict[str, object] = {}
+    connect = psycopg.AsyncConnection.connect
+
+    async def recording(**settings: object) -> psycopg.AsyncConnection:
+        given.update(settings)
+        return await connect(**settings)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(psycopg.AsyncConnection, "connect", recording)
+
+    async def nothing(_connection: Connection) -> None:
+        return None
+
+    assert _run(configuration, nothing) == ("SUCCESS", None)
+    assert {key: given[key] for key in _GIVEN} == {
+        "sslmode": "prefer",
+        "sslcertmode": "disable",
+        "gssencmode": "disable",
+        "client_encoding": "UTF8",
+        "options": "-c search_path=public",
+        "application_name": APPLICATION_NAME,
+        "connect_timeout": 5,
+    }
+
+
 _GIVEN = frozenset(
     {
         "sslmode",
