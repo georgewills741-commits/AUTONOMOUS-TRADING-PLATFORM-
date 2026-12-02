@@ -6,12 +6,15 @@ declared server secret, read through `atp.config` from the process environment, 
 file or another variable. The parameters that decide where the connection goes, as whom, and
 how (host, port, database, user, password, timeout, TLS and GSS encryption, client
 certificate, options, encoding, and application name) are given explicitly, and the database
-refuses to connect (`StorageNotConfigured`) while any environment variable libpq reads is set:
-those of its connection options, which libpq itself lists (`libpq_environment_variables`), and
-the session settings and files it also reads. So no variable of the process environment
-changes the connection, and the configuration stays its one source (GOV-014). No password file
+refuses to connect (`StorageNotConfigured`) while any of libpq's own environment variables is
+set: those of its connection options, which libpq itself lists (`libpq_environment_variables`),
+and the session settings and files it also reads. So no variable of libpq's own changes the
+connection, and the configuration stays its one source of settings (GOV-014). No password file
 or service file is read, since the password is given and no service is named, and no client
-certificate is sent.
+certificate is sent. libpq still reads, from the directory `HOME` names,
+`~/.postgresql/root.crt` and `root.crl`: with `prefer`, a root certificate there makes it verify
+the server's certificate and, if that fails, connect without TLS; OpenSSL reads its own
+configuration.
 
 `Database.transaction` runs the caller's work in one transaction and gives its outcome:
 
@@ -100,8 +103,9 @@ class StorageFailure:
 
 
 def libpq_environment_variables() -> frozenset[str]:
-    """Every environment variable the linked libpq reads: those of its connection options, as
-    libpq lists them, and the session settings and files it also reads."""
+    """libpq's own environment variables: those of its connection options, as the linked libpq
+    lists them, and the session settings and files it also reads. `HOME`, through which libpq
+    finds its certificate files, and OpenSSL's variables are not libpq's own."""
     options = frozenset(
         option.envvar.decode("ascii")
         for option in pq.Conninfo.get_defaults()

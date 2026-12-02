@@ -12,6 +12,7 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 import duckdb
+import psycopg
 import pytest
 
 from atp.config import Configuration
@@ -391,6 +392,114 @@ def test_without_an_archive_directory_the_archived_tables_keep_their_days(
         assert by_table[table].kept_because == "no archive directory is configured"
     assert by_table["marketdata_ticker"].dropped
     assert (trades, tickers) == (2, 0)
+
+
+@pytest.mark.req("MKD-007", "TEC-012")
+def test_a_table_whose_recorded_contracts_are_not_the_code_s_keeps_its_days(
+    configuration: Configuration, tmp_path: Path
+) -> None:
+    old, _recent = _old_and_recent()
+
+    async def change(connection: Connection) -> None:
+        await connection.execute(
+            "UPDATE atp_table_contract SET contract_version = '2.0'"
+            " WHERE table_name IN ('marketdata_trade', 'marketdata_ticker')"
+        )
+
+    async def run(
+        database: Database,
+    ) -> tuple[tuple[RetentionResult, ...], tuple[int, int], tuple[int, int]]:
+        await _write(database, old)
+        before = (
+            await _count(database, "marketdata_trade"),
+            await _count(database, "marketdata_ticker"),
+        )
+        _value(await database.transaction(change, timeout_seconds=10))
+        results = await _retain(database, tmp_path)
+        after = (
+            await _count(database, "marketdata_trade"),
+            await _count(database, "marketdata_ticker"),
+        )
+        return results, before, after
+
+    results, before, after = _session(configuration, run)
+    by_table = {result.table: result for result in results}
+    for table in ("marketdata_trade", "marketdata_ticker"):
+        assert by_table[table] == RetentionResult(
+            table,
+            _day(OLD),
+            None,
+            False,
+            "the table's recorded contracts are not the code's",
+        )
+    assert after == before
+    assert before[0] > 0
+    assert before[1] > 0
+    assert not (tmp_path / "marketdata_trade").exists()
+    assert by_table["marketdata_ohlcv_bar"].dropped
+
+
+def _lose_a_commit(
+    monkeypatch: pytest.MonkeyPatch, number: int, error: BaseException | None
+) -> None:
+    """The `number`th commit from now does not commit: it raises `error`, or, when that is
+    None, waits without an answer."""
+    original = psycopg.AsyncConnection.commit
+    commits = [0]
+
+    async def commit(self: Connection) -> None:
+        commits[0] += 1
+        if commits[0] != number:
+            await original(self)
+        elif error is not None:
+            raise error
+        else:
+            await asyncio.sleep(60)
+
+    monkeypatch.setattr(psycopg.AsyncConnection, "commit", commit)
+
+
+@pytest.mark.req("ARCH-042", "MKD-007")
+@pytest.mark.parametrize(
+    ("error", "dropped", "reason"),
+    [
+        (
+            psycopg.OperationalError("the connection broke as the commit was sent"),
+            None,
+            "the transaction's result is unknown",
+        ),
+        (None, None, "the transaction's commit timed out"),
+        (
+            psycopg.errors.SerializationFailure("refused"),
+            False,
+            "the transaction failed (server-error)",
+        ),
+    ],
+)
+def test_a_drop_not_known_to_be_done_is_reported_so_with_its_archive(
+    configuration: Configuration,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    error: BaseException | None,
+    dropped: bool | None,
+    reason: str,
+) -> None:
+    async def run(database: Database) -> tuple[RetentionResult, ...]:
+        await _write(database, [validated(trade(receive=OLD), OLD)])
+        # The first commit is the listing's; the second, the day's archive and drop.
+        _lose_a_commit(monkeypatch, 2, error)
+        unknown = await retain(
+            database, archive_directory=str(tmp_path), now_ns=NOW, timeout_seconds=10
+        )
+        again = await _retain(database, tmp_path)
+        return unknown + again
+
+    unknown, again = _session(configuration, run)
+    final = tmp_path / "marketdata_trade" / f"{_day(OLD).isoformat()}.parquet"
+    assert unknown == RetentionResult(
+        "marketdata_trade", _day(OLD), final, dropped, reason
+    )
+    assert again == RetentionResult("marketdata_trade", _day(OLD), final, True, None)
 
 
 @pytest.mark.req("MKD-007", "TEC-012")

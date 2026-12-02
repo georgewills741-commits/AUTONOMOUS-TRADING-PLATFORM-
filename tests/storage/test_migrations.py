@@ -178,6 +178,28 @@ def test_a_component_s_migrations_are_numbered_from_one_and_declared(
         "INSERT INTO sample VALUES (1) ON CONFLICT DO UPDATE SET n = 2;",
         "SELECT drop_chunks('sample', older_than => 10);",
         "SELECT add_retention_policy('sample', drop_after => 10);",
+        # Read as PostgreSQL reads them, quotes do not hide what follows them.
+        (
+            "COMMENT ON TABLE sample IS $$the table's rows$$; DELETE FROM sample;"
+            " COMMENT ON TABLE sample IS 'kept';"
+        ),
+        (
+            "COMMENT ON TABLE sample IS $a$ $$ it's $a$; DELETE FROM sample;"
+            " COMMENT ON TABLE sample IS 'kept';"
+        ),
+        (
+            'CREATE TABLE "it\'s" (n integer); TRUNCATE sample;'
+            " COMMENT ON TABLE sample IS 'kept';"
+        ),
+        (
+            "COMMENT ON TABLE sample IS E'it\\'s'; DROP TABLE sample;"
+            " COMMENT ON TABLE sample IS 'kept';"
+        ),
+        "SELECT CASE WHEN true THEN 'x' ELSE'a\\' END; DELETE FROM sample; SELECT 'y';",
+        (
+            "CREATE FUNCTION f() RETURNS void LANGUAGE sql"
+            " AS $body$ DELETE FROM sample $body$;"
+        ),
     ],
 )
 def test_a_migration_that_keeps_rows_holds_no_statement_that_rewrites_them(
@@ -201,6 +223,8 @@ def test_words_in_a_migration_s_comments_and_strings_are_not_statements(
         + "-- no UPDATE or DROP here\n/* nor DELETE,\n TRUNCATE */\n"
         + "CREATE TABLE sample (n integer, updated_at bigint, drops integer);\n"
         + "COMMENT ON TABLE sample IS 'a book-update, a DROP, and it''s DELETE';\n"
+        + 'CREATE TABLE "drop" (n integer);\n'
+        + "COMMENT ON TABLE sample IS E'no \\'DELETE\\' here';\n"
     }
     (migration,) = load_migrations("sample", _package(tmp_path, monkeypatch, files))
     assert not migration.rewrites_rows

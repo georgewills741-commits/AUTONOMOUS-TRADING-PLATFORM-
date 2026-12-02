@@ -359,27 +359,76 @@ def _subscript_of(subscript: ast.Subscript, names: set[str]) -> bool:
 
 
 def _import_functions(tree: ast.Module) -> set[str]:
-    """Names that import a module named by a string: `import_module` and `resolve_name`
-    (`pkgutil`'s), under any name each is imported as, and `__import__`."""
+    """Names that import, run, or find a module named by a string: `import_module`,
+    `resolve_name` (`pkgutil`'s), `locate` (`pydoc`'s), `run_module` (`runpy`'s), and
+    `find_spec` (`importlib.util`'s), under any name each is imported as, and `__import__`."""
     return (
-        {"import_module", "__import__", "resolve_name"}
+        {
+            "import_module",
+            "__import__",
+            "resolve_name",
+            "locate",
+            "run_module",
+            "find_spec",
+        }
         | _imported_names(tree, "importlib", "import_module")
         | _imported_names(tree, "pkgutil", "resolve_name")
+        | _imported_names(tree, "pydoc", "locate")
+        | _imported_names(tree, "runpy", "run_module")
+        | _imported_names(tree, "importlib.util", "find_spec")
     )
 
 
+# The keyword each import function names its module by: `name` (`import_module`,
+# `__import__`, `resolve_name`, `find_spec`), `mod_name` (`run_module`), `path` (`locate`).
+MODULE_KEYWORDS = frozenset({"name", "mod_name", "path"})
+
+
 def _named_module(node: ast.Call) -> str | None:
-    """The module a call of an import function names by a constant, given first or as its
-    `name` keyword (for `resolve_name`, the part before a colon); None for any other name."""
+    """The module a call of an import function names by a constant, given first or by its
+    keyword in `MODULE_KEYWORDS` (for `resolve_name`, the part before a colon); None for any
+    other name."""
     given = (
         node.args[0]
         if node.args
         else next(
-            (keyword.value for keyword in node.keywords if keyword.arg == "name"), None
+            (
+                keyword.value
+                for keyword in node.keywords
+                if keyword.arg in MODULE_KEYWORDS
+            ),
+            None,
         )
     )
     if isinstance(given, ast.Constant) and isinstance(given.value, str):
         return given.value.split(":")[0]
+    return None
+
+
+def _module_named_in_text(node: ast.AST, import_functions: set[str]) -> str | None:
+    """The module a node names by a constant: one given to an import function
+    (`_named_module`), or one looked up in `sys.modules` (`sys.modules['x']` or
+    `sys.modules.get('x')`, the attribute `modules` reached by any name); else None."""
+    if isinstance(node, ast.Call) and _called_name(node) in import_functions:
+        return _named_module(node)
+    looked_up: ast.expr | None = None
+    if (
+        isinstance(node, ast.Subscript)
+        and isinstance(node.value, ast.Attribute)
+        and node.value.attr == "modules"
+    ):
+        looked_up = node.slice
+    elif (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "get"
+        and isinstance(node.func.value, ast.Attribute)
+        and node.func.value.attr == "modules"
+        and node.args
+    ):
+        looked_up = node.args[0]
+    if isinstance(looked_up, ast.Constant) and isinstance(looked_up.value, str):
+        return looked_up.value
     return None
 
 
@@ -714,9 +763,9 @@ def pydantic_findings(source_root: Path) -> list[str]:
     `validate_call`, or a `TypeAdapter` would build values, `Decimal` from a float included,
     without the contract kernel's strictness and redaction. Outside `atp.contracts`, Pydantic
     is therefore imported only by name, and only the names in `PYDANTIC_ALLOWED`: no
-    `import pydantic`, no import from its submodules, and nothing from `pydantic_core`. An
-    import function given one of them by a constant, by position or as `name`, is a finding
-    too (`_named_module`); a module named only at run time is caught in review.
+    `import pydantic`, no import from its submodules, and nothing from `pydantic_core`. One of
+    them named by a constant to an import function, or looked up in `sys.modules`, is a finding
+    too (`_module_named_in_text`); a module named only at run time is caught in review.
     """
     findings: list[str] = []
     for path in _python_files(source_root):
@@ -727,11 +776,7 @@ def pydantic_findings(source_root: Path) -> list[str]:
         import_functions = _import_functions(tree)
         for node in ast.walk(tree):
             where = f"{path.relative_to(source_root)}:{getattr(node, 'lineno', 0)}"
-            named = (
-                _named_module(node)
-                if isinstance(node, ast.Call) and _called_name(node) in import_functions
-                else None
-            )
+            named = _module_named_in_text(node, import_functions)
             if named is not None and named.split(".")[0] in PYDANTIC_PACKAGES:
                 findings.append(f"{where}: {named} imported by name")
             if isinstance(node, ast.ClassDef):
@@ -793,6 +838,21 @@ DAY_LENGTH_NS = 86_400_000_000_000
 DAY_DYNAMIC = FLOAT_DYNAMIC | frozenset({"setattr", "delattr"})
 # The dunders it may name, as an attribute only: a class's name, which it reports for an error.
 DAY_DUNDER_ATTRIBUTES = frozenset({"__name__"})
+# Modules that reach a function or a module by its name in text, which the archive imports none
+# of: `operator`'s getters and callers, the resolvers, and `sys.modules`.
+DAY_RESOLVER_MODULES = frozenset(
+    {"operator", "pkgutil", "pydoc", "importlib", "runpy", "sys", "builtins"}
+)
+
+
+def _names_a_division(text: str) -> bool:
+    """Whether a string names, as one of its parts between dots and colons, a dunder or a
+    division function (`'operator:floordiv'`, `'__floordiv__'`)."""
+    return any(
+        part in OPERATOR_DIVISION | DIVISION_METHODS
+        or (part.startswith("__") and part.endswith("__"))
+        for part in text.replace(":", ".").split(".")
+    )
 
 
 def _day_divisor_bindings(tree: ast.Module) -> list[ast.AST]:
@@ -852,8 +912,10 @@ def day_division_findings(source_root: Path) -> list[str]:
     forms, and a call of `divmod` are allowed, each by `DAY_NS`; `divmod` named in any other way
     (handed on, or reached as an attribute and not called), the `operator` module's division,
     a context's `divide_int`, a shift, and `int` called on a true division are findings whatever
-    they divide by. So are a star import there, every builtin of `DAY_DYNAMIC` and every dunder
-    named there (as a name or an attribute; `DAY_DUNDER_ATTRIBUTES` as an attribute only), and `DAY_NS` bound by its name anywhere but once,
+    they divide by. So are a star import there, an import of `DAY_RESOLVER_MODULES`, every
+    builtin of `DAY_DYNAMIC` and every dunder named there (as a name or an attribute;
+    `DAY_DUNDER_ATTRIBUTES` as an attribute only), a string naming a dunder or a division
+    function (`_names_a_division`), and `DAY_NS` bound by its name anywhere but once,
     at module level, to a day's length in nanoseconds. Anywhere in `src/`, `DAY_NS` set or
     deleted as an attribute, given as a keyword, or written in a string other than as an entry
     of `__all__` is a finding. A name or a divisor computed at run time, and a true division
@@ -928,6 +990,23 @@ def day_division_findings(source_root: Path) -> list[str]:
             alias.name == "*" for alias in node.names
         ):
             findings.append(f"{where}: imports every name of a module")
+        elif (
+            isinstance(node, ast.Import)
+            and any(
+                alias.name.split(".")[0] in DAY_RESOLVER_MODULES for alias in node.names
+            )
+        ) or (
+            isinstance(node, ast.ImportFrom)
+            and not node.level
+            and (node.module or "").split(".")[0] in DAY_RESOLVER_MODULES
+        ):
+            findings.append(f"{where}: imports a module that reaches names in text")
+        elif (
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and _names_a_division(node.value)
+        ):
+            findings.append(f"{where}: names a dunder or a division in a string")
     for path in _python_files(source_root):
         other = _parse(path)
         parents = _parents(other)
@@ -1069,9 +1148,9 @@ def _imported_modules(
     and `from .. import contracts` import `atp.contracts`). So is an attribute path on a name
     bound to the root (`import atp` or `import atp.numeric`, then `atp.contracts.Outcome`; the
     root's own dunders, such as `atp.__path__`, are not modules), and a module named by a
-    constant given to `importlib.import_module`, `__import__`, or `pkgutil.resolve_name`, first
-    or as its `name` keyword. A module named only at run time (a computed or relative name given
-    to one of them) is caught in review.
+    constant given to an import function (`_import_functions`), first or by its keyword, or
+    looked up in `sys.modules` (`_module_named_in_text`). A module named only at run time (a
+    computed or relative name given to one of them) is caught in review.
     """
     parents = _parents(tree)
     import_functions = _import_functions(tree)
@@ -1115,10 +1194,8 @@ def _imported_modules(
                 path.append(parent.attr)
                 child = parent
             yield ".".join(path), ()
-        elif isinstance(node, ast.Call) and _called_name(node) in import_functions:
-            named = _named_module(node)
-            if named is not None:
-                yield named, ()
+        elif (named := _module_named_in_text(node, import_functions)) is not None:
+            yield named, ()
 
 
 def import_cycles(allowed: dict[str, frozenset[str]]) -> list[str]:
@@ -1695,6 +1772,16 @@ def test_the_database_drivers_are_imported_only_where_storage_is() -> None:
         ("storage", "import asyncpg\n"),
         ("marketdata", "import psycopg2\n"),
         ("exchange", "from sqlalchemy import create_engine\n"),
+        ("health", "import importlib.util\nimportlib.util.find_spec('psycopg')\n"),
+        ("health", "from importlib.util import find_spec as spec\nspec('duckdb')\n"),
+        ("health", "import pydoc\npydoc.locate('psycopg')\n"),
+        ("health", "import pydoc\npydoc.locate(path='duckdb')\n"),
+        ("health", "from pydoc import locate as find\nfind('duckdb')\n"),
+        ("health", "import runpy\nrunpy.run_module('duckdb')\n"),
+        ("health", "import runpy\nrunpy.run_module(mod_name='duckdb')\n"),
+        ("health", "from runpy import run_module as run\nrun('duckdb')\n"),
+        ("health", "import sys\nm = sys.modules['psycopg']\n"),
+        ("health", "import sys\nm = sys.modules.get('duckdb')\n"),
     ],
 )
 def test_the_driver_scanner_finds_planted_samples(
@@ -2166,6 +2253,8 @@ def test_a_float_type_hint_or_check_is_not_a_finding(copy_of_source: Path) -> No
         "import importlib\nm = importlib.import_module(name='pydantic')\n",
         "m = __import__(name='pydantic_core')\n",
         "import pkgutil\nm = pkgutil.resolve_name('pydantic:BaseModel')\n",
+        "import sys\nm = sys.modules['pydantic']\n",
+        "import pydoc\nm = pydoc.locate('pydantic.BaseModel')\n",
     ],
 )
 def test_the_pydantic_scanner_finds_planted_samples(
@@ -2244,6 +2333,22 @@ def test_the_archive_divides_times_only_by_the_length_of_a_day() -> None:
         "x = 7 >> 1\n",
         "x = 7\nx <<= 1\n",
         "x = int(7 / 2)\n",
+        "import operator\nf = operator.methodcaller('__floordiv__', 7)\n",
+        "import operator\nf = operator.attrgetter('__floordiv__')\n",
+        "import pkgutil\nf = pkgutil.resolve_name('operator:floordiv')\n",
+        "import pydoc\nf = pydoc.locate('operator.floordiv')\n",
+        "import runpy\n",
+        "import importlib.util\n",
+        "from operator import attrgetter\n",
+        "f = '__floordiv__'\n",
+        "f = 'operator.floordiv'\n",
+        "f = 'operator:mod'\n",
+        "f = 'divmod'\n",
+        "f = '__dict__'\n",
+        "import pkgutil\n",
+        "import pydoc\n",
+        "import sys\n",
+        "import builtins\n",
     ],
 )
 def test_the_day_division_scanner_finds_planted_samples(
@@ -2359,6 +2464,13 @@ def test_a_float_conversion_is_found_inside_atp_numeric_too(
         (
             "config",
             "import pkgutil\nm = pkgutil.resolve_name('atp.marketdata:Trade')\n",
+        ),
+        ("config", "import pydoc\nm = pydoc.locate('atp.storage.Database')\n"),
+        ("config", "import sys\nm = sys.modules['atp.storage']\n"),
+        ("config", "import runpy\nrunpy.run_module('atp.marketdata')\n"),
+        (
+            "config",
+            "import importlib.util\ns = importlib.util.find_spec('atp.marketdata')\n",
         ),
     ],
 )

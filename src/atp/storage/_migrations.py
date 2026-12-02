@@ -5,14 +5,15 @@ A component's migrations are SQL files in its package's `migrations` directory, 
 `NNNN_name.sql` and numbered from 0001 without a gap. Each file's first line declares whether
 it keeps the rows already stored (`-- atp-migration: keeps-rows`) or rewrites them
 (`-- atp-migration: rewrites-rows`: it changes, moves, or deletes stored rows, or changes a
-column's type). A file that declares it keeps stored rows is refused if, outside its comments
-and its string constants, it holds `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE`, `DROP`,
+column's type). A file that declares it keeps stored rows is refused if, outside its comments,
+its string constants (backslash escapes in `E'...'` included), and its quoted identifiers, as
+PostgreSQL reads them, it holds `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE`, `DROP`,
 `ALTER ... TYPE`, or TimescaleDB's `drop_chunks` or `add_retention_policy`. The check reads
-words and does not parse SQL: such a word in a function's dollar-quoted body is refused too,
-and a string with backslash escapes (`E'...'`) is read as a standard one, so a migration that
-needs either declares that it rewrites stored rows, as one that rewrites them must. A statement
-built at run time, or another function that changes stored rows, is caught in review. Migrations only move forward: none is changed once applied, and none
-is undone; a correction is a new migration.
+words and does not parse SQL: a dollar-quoted body, a function's or a string's, is read the same
+way on its own, so such a word in it is refused too, and a migration that needs one declares
+that it rewrites stored rows, as one that rewrites them must. A statement built at run time, or
+another function that changes stored rows, is caught in review. Migrations only move forward:
+none is changed once applied, and none is undone; a correction is a new migration.
 
 `migrate` applies, in one transaction, every migration not yet applied: `atp.storage`'s own
 first, then each given component's, in order, recording each with its checksum; the versions
@@ -65,8 +66,17 @@ _REWRITING: Final = re.compile(
     rb"|\bALTER\b[^;]*\bTYPE\b",
     flags=re.ASCII | re.IGNORECASE,
 )
+# What a migration holds besides statements, as PostgreSQL reads them: its comments, its
+# string constants (an `E` before one, not ending a name, takes backslash escapes), its quoted
+# identifiers, and its dollar-quoted bodies, whose text `_statements` reads on its own.
 _NOT_STATEMENTS: Final = re.compile(
-    rb"--[^\n]*|/\*.*?\*/|'(?:[^']|'')*'", flags=re.DOTALL
+    rb"--[^\n]*"
+    rb"|/\*.*?\*/"
+    rb"|(?<![A-Za-z0-9_$\x80-\xff])[Ee]'(?:[^'\\]|\\.|'')*'"
+    rb"|'(?:[^']|'')*'"
+    rb'|"(?:[^"]|"")*"'
+    rb"|\$(?P<tag>(?:[A-Za-z_\x80-\xff][A-Za-z0-9_\x80-\xff]*)?)\$(?P<body>.*?)\$(?P=tag)\$",
+    flags=re.DOTALL,
 )
 _REWRITES_ROWS: Final = b"-- atp-migration: rewrites-rows\n"
 # The key of the transaction-level advisory lock that runs one migration at a time.
@@ -100,6 +110,17 @@ type Backup = Callable[[tuple[Migration, ...]], Awaitable[None]]
 rows, are applied; it returns only once the backup exists, and raises otherwise."""
 
 
+def _statements(data: bytes) -> bytes:
+    """A migration's text without what `_NOT_STATEMENTS` matches; a dollar-quoted body is read
+    the same way, on its own, and kept, so its words are read as statements too."""
+
+    def kept(found: re.Match[bytes]) -> bytes:
+        body = found.group("body")
+        return b" " if body is None else b" " + _statements(body) + b" "
+
+    return _NOT_STATEMENTS.sub(kept, data)
+
+
 def load_migrations(component: str, package: str) -> tuple[Migration, ...]:
     """The migrations of `component`, read from the `migrations` directory of `package`: every
     `.sql` file there, numbered from 0001 without a gap, each declaring on its first line
@@ -121,7 +142,7 @@ def load_migrations(component: str, package: str) -> tuple[Migration, ...]:
         data = directory.joinpath(file_name).read_bytes()
         if data.startswith(_KEEPS_ROWS):
             rewrites_rows = False
-            if _REWRITING.search(_NOT_STATEMENTS.sub(b" ", data)) is not None:
+            if _REWRITING.search(_statements(data)) is not None:
                 msg = (
                     f"{component}: migration {version} declares that it keeps stored rows, "
                     "and holds a statement that rewrites them"

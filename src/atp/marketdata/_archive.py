@@ -11,9 +11,13 @@ made durable (the file, its name in the table's directory, and that directory's 
 archive directory, which must exist: it is never created); and only then is the day dropped
 from the database. The comparison is of the
 SHA-256 of each side's rows in order, read in batches, so a day of any size is verified in
-bounded memory. A day of any other table but the gaps', which are kept, is dropped. A day whose
-archive fails in any step keeps its rows, and its result says why; it is tried again at the
-next `retain`. While a day is archived, writes into it wait, so no row is dropped unarchived.
+bounded memory. A day of any other table but the gaps', which are kept, is dropped. Before a
+day is read or dropped, its table's recorded contracts are checked against the code's (D5): a
+table whose record differs keeps its rows. A day whose archive fails in any step keeps its rows,
+and its result says why; it is tried again at the next `retain`. A drop whose commit has no
+known result (TIMEOUT or UNKNOWN) is reported as such, `dropped` None, with the file the day
+was archived to if it was made durable. While a day is archived, writes into it wait, so no row
+is dropped unarchived.
 
 An archive file is read back with `read_archive`, through the same contracts.
 """
@@ -46,7 +50,14 @@ from atp.marketdata._tables import (
     StoredRowRefused,
     Table,
 )
-from atp.storage import Connection, Database, StorageFailure, contract_key
+from atp.storage import (
+    Connection,
+    Database,
+    StorageFailure,
+    TableContractMismatch,
+    contract_key,
+    require_table_contracts,
+)
 
 RETENTION_DAYS: Final = 30
 """How long market data is kept in the database before it is archived or dropped (values
@@ -82,13 +93,15 @@ class ArchiveRefused(RuntimeError):
 
 @dataclass(frozen=True, slots=True)
 class RetentionResult:
-    """What `retain` did with one day of one table: the file it archived the day to, whether
-    the day was dropped from the database, and, where it kept the day's rows, why."""
+    """What `retain` did with one day of one table: the file it archived the day to, once that
+    file was made durable; whether the day was dropped from the database, None when the drop's
+    commit has no known result (TIMEOUT or UNKNOWN), its rows perhaps dropped; and, where it did
+    not drop them, or does not know, why."""
 
     table: str
     day: datetime.date
     archived_to: Path | None
-    dropped: bool
+    dropped: bool | None
     kept_because: str | None
 
 
@@ -342,9 +355,12 @@ async def _archive_day(
     chunk: str,
     range_start_ns: int,
     directory: Path,
+    made_durable: list[Path],
 ) -> Path:
-    """Archive one day of `table`, verify it, make it durable, and drop the day: the archive's
-    path."""
+    """Archive one day of `table`, verify it, make it durable, adding its path to
+    `made_durable`, and drop the day: the archive's path."""
+    # The rows are read and dropped only as the contracts the table records (D5).
+    await require_table_contracts(connection, table.name, table.contracts)
     range_end_ns = range_start_ns + DAY_NS
     day = _day(range_start_ns)
     # Writes into the day wait until the transaction ends, so none is dropped unarchived.
@@ -414,11 +430,13 @@ async def _archive_day(
     await asyncio.to_thread(_fsync, final)
     await asyncio.to_thread(_fsync, table_directory)
     await asyncio.to_thread(_fsync, directory)
+    made_durable.append(final)
     await _drop_day(connection, table, range_start_ns)
     return final
 
 
 async def _drop_day(connection: Connection, table: Table, range_start_ns: int) -> None:
+    await require_table_contracts(connection, table.name, table.contracts)
     await connection.execute(
         "SELECT drop_chunks(%s, older_than => %s::bigint, newer_than => %s::bigint)",
         (table.name, range_start_ns + DAY_NS, range_start_ns),
@@ -443,6 +461,18 @@ async def _old_days(
         for chunk, start, end in await cursor.fetchall():
             days.append((table, str(chunk), int(start), int(end)))
     return days
+
+
+_NOT_THE_CODES: Final = "the table's recorded contracts are not the code's"
+
+
+def _dropped(outcome: Outcome[object, StorageFailure]) -> bool | None:
+    return outcome.fold(
+        on_success=lambda _value: True,
+        on_failure=lambda _failure: False,
+        on_timeout=lambda: None,
+        on_unknown=lambda: None,
+    )
 
 
 def _describe(outcome: Outcome[object, StorageFailure]) -> str | None:
@@ -499,13 +529,20 @@ async def retain(
             )
             continue
         if not table.archived:
-            dropped = await database.transaction(
-                functools.partial(_drop_day, table=table, range_start_ns=start),
-                timeout_seconds=timeout_seconds,
-            )
-            reason = _describe(dropped)
+            try:
+                dropped = await database.transaction(
+                    functools.partial(_drop_day, table=table, range_start_ns=start),
+                    timeout_seconds=timeout_seconds,
+                )
+            except TableContractMismatch:
+                results.append(
+                    RetentionResult(table.name, day, None, False, _NOT_THE_CODES)
+                )
+                continue
             results.append(
-                RetentionResult(table.name, day, None, reason is None, reason)
+                RetentionResult(
+                    table.name, day, None, _dropped(dropped), _describe(dropped)
+                )
             )
             continue
         if archive_directory is None:
@@ -516,6 +553,7 @@ async def retain(
             )
             continue
         directory = Path(archive_directory)
+        made_durable: list[Path] = []
         try:
             archived = await database.transaction(
                 functools.partial(
@@ -524,9 +562,16 @@ async def retain(
                     chunk=chunk,
                     range_start_ns=start,
                     directory=directory,
+                    made_durable=made_durable,
                 ),
                 timeout_seconds=timeout_seconds,
             )
+        except TableContractMismatch:
+            durable = made_durable[0] if made_durable else None
+            results.append(
+                RetentionResult(table.name, day, durable, False, _NOT_THE_CODES)
+            )
+            continue
         except (ArchiveRefused, StoredRowRefused, OSError, duckdb.Error) as error:
             # Reported, and the day's rows are kept. The platform's own refusals name the
             # table and day only; another error's text can quote stored data, so only its
@@ -536,18 +581,17 @@ async def retain(
                 if isinstance(error, (ArchiveRefused, StoredRowRefused))
                 else type(error).__name__
             )
+            durable = made_durable[0] if made_durable else None
             results.append(
                 RetentionResult(
-                    table.name, day, None, False, f"the archive failed: {detail}"
+                    table.name, day, durable, False, f"the archive failed: {detail}"
                 )
             )
             continue
-        reason = _describe(archived)
-        path = archived.fold(
-            on_success=lambda written: written,
-            on_failure=lambda _failure: None,
-            on_timeout=lambda: None,
-            on_unknown=lambda: None,
+        durable = made_durable[0] if made_durable else None
+        results.append(
+            RetentionResult(
+                table.name, day, durable, _dropped(archived), _describe(archived)
+            )
         )
-        results.append(RetentionResult(table.name, day, path, reason is None, reason))
     return tuple(results)
